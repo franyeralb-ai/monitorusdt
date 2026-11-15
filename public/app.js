@@ -101,23 +101,107 @@ function parseFlexibleVesAmount(rawStr) {
   return Number.isFinite(num) && num > 0 ? num : 0;
 }
 
-function formatMsToTimeInput(ms) {
-  if (!ms) return '';
-  const d = new Date(Number(ms));
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${hh}:${mm}`;
+function initTimeSelectPickers() {
+  const hourOpts = Array.from({ length: 12 }, (_, i) => {
+    const val = String(i + 1).padStart(2, '0');
+    return `<option value="${val}">${val} h</option>`;
+  }).join('');
+
+  const minOpts = Array.from({ length: 60 }, (_, i) => {
+    const val = String(i).padStart(2, '0');
+    return `<option value="${val}">${val} m</option>`;
+  }).join('');
+
+  const secOpts = Array.from({ length: 60 }, (_, i) => {
+    const val = String(i).padStart(2, '0');
+    return `<option value="${val}">${val} s</option>`;
+  }).join('');
+
+  const startHourEl = document.getElementById('cycleStartHourSelect');
+  const startMinEl = document.getElementById('cycleStartMinSelect');
+  const startSecEl = document.getElementById('cycleStartSecSelect');
+  const startAmPmEl = document.getElementById('cycleStartAmPmSelect');
+
+  if (startHourEl) {
+    startHourEl.innerHTML = `<option value="">⚡ Ahora</option>${hourOpts}`;
+  }
+  if (startMinEl) startMinEl.innerHTML = minOpts;
+  if (startSecEl) startSecEl.innerHTML = secOpts;
+
+  if (startHourEl) {
+    startHourEl.addEventListener('change', () => {
+      const hasHour = Boolean(startHourEl.value);
+      if (startMinEl) startMinEl.disabled = !hasHour;
+      if (startSecEl) startSecEl.disabled = !hasHour;
+      if (startAmPmEl) startAmPmEl.disabled = !hasHour;
+      if (hasHour && startAmPmEl) {
+        const now = new Date();
+        startAmPmEl.value = now.getHours() >= 12 ? 'PM' : 'AM';
+      }
+    });
+  }
+
+  const editHourEl = document.getElementById('editCycleHourSelect');
+  const editMinEl = document.getElementById('editCycleMinSelect');
+  const editSecEl = document.getElementById('editCycleSecSelect');
+
+  if (editHourEl) editHourEl.innerHTML = hourOpts;
+  if (editMinEl) editMinEl.innerHTML = minOpts;
+  if (editSecEl) editSecEl.innerHTML = secOpts;
 }
 
-function parseTodayTimeInputToMs(timeStr, baseDateMs = null) {
-  const raw = String(timeStr || '').trim();
-  if (!raw || !raw.includes(':')) return 0;
-  const parts = raw.split(':');
-  const hh = Number(parts[0]);
-  const mm = Number(parts[1]);
-  if (!Number.isFinite(hh) || !Number.isFinite(mm)) return 0;
+function setTimeSelectValuesFromMs(prefix, ms, allowEmpty = false) {
+  const hourEl = document.getElementById(`${prefix}HourSelect`);
+  const minEl = document.getElementById(`${prefix}MinSelect`);
+  const secEl = document.getElementById(`${prefix}SecSelect`);
+  const ampmEl = document.getElementById(`${prefix}AmPmSelect`);
+  if (!hourEl || !minEl || !secEl || !ampmEl) return;
+
+  if (!ms && allowEmpty) {
+    hourEl.value = '';
+    minEl.value = '00';
+    secEl.value = '00';
+    minEl.disabled = true;
+    secEl.disabled = true;
+    ampmEl.disabled = true;
+    return;
+  }
+
+  const d = new Date(Number(ms || Date.now()));
+  const h24 = d.getHours();
+  const h12 = h24 % 12 || 12;
+  const ampm = h24 >= 12 ? 'PM' : 'AM';
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+
+  minEl.disabled = false;
+  secEl.disabled = false;
+  ampmEl.disabled = false;
+
+  hourEl.value = String(h12).padStart(2, '0');
+  minEl.value = mm;
+  secEl.value = ss;
+  ampmEl.value = ampm;
+}
+
+function getTimeSelectMs(prefix, baseDateMs = null) {
+  const hourEl = document.getElementById(`${prefix}HourSelect`);
+  const minEl = document.getElementById(`${prefix}MinSelect`);
+  const secEl = document.getElementById(`${prefix}SecSelect`);
+  const ampmEl = document.getElementById(`${prefix}AmPmSelect`);
+  if (!hourEl || !hourEl.value) return 0;
+
+  let h12 = Number(hourEl.value);
+  const mm = Number(minEl ? minEl.value : 0);
+  const ss = Number(secEl ? secEl.value : 0);
+  const ampm = String(ampmEl ? ampmEl.value : 'AM').toUpperCase();
+
+  if (!Number.isFinite(h12)) return 0;
+  let h24 = h12 % 12;
+  if (ampm === 'PM') h24 += 12;
+
   const ref = baseDateMs ? new Date(Number(baseDateMs)) : new Date();
-  const target = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate(), hh, mm, 0, 0);
+  const target = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate(), h24, mm, ss, 0);
   return target.getTime();
 }
 
@@ -228,6 +312,7 @@ function unlockAppScreen() {
 document.addEventListener('DOMContentLoaded', () => {
   localStorage.removeItem('p2p_auth_token');
   sessionStorage.removeItem('p2p_auth_token');
+  initTimeSelectPickers();
   setupEventListeners();
   showLoginScreen();
 });
@@ -556,8 +641,7 @@ function setupEventListeners() {
     const payMethod = state.selectedBank;
     const targetVesInput = document.getElementById('cycleTargetVesInput');
     const targetVes = targetVesInput ? parseFlexibleVesAmount(targetVesInput.value) : 0;
-    const startTimeInput = document.getElementById('cycleStartTimeInput');
-    const customStartMs = startTimeInput && startTimeInput.value ? parseTodayTimeInputToMs(startTimeInput.value) : 0;
+    const customStartMs = getTimeSelectMs('cycleStart');
     const payload = {
       clientId,
       payMethod,
@@ -575,7 +659,7 @@ function setupEventListeners() {
         body: JSON.stringify(payload)
       });
       if (targetVesInput) targetVesInput.value = '';
-      if (startTimeInput) startTimeInput.value = '';
+      setTimeSelectValuesFromMs('cycleStart', 0, true);
       state.activeCycles = res.activeCycles || state.activeCycles;
       state.viewingHistoryCycle = null;
       renderAll();
@@ -604,16 +688,13 @@ function setupEventListeners() {
       if (isHidden) {
         const targetInp = document.getElementById('editCycleTargetVesInput');
         const addInp = document.getElementById('addCycleExtraVesInput');
-        const timeInp = document.getElementById('editCycleStartTimeInput');
         if (targetInp) {
           targetInp.value = activeCycle.targetVes ? fmtVes.format(Number(activeCycle.targetVes)) : '';
         }
         if (addInp) {
           addInp.value = '';
         }
-        if (timeInp) {
-          timeInp.value = formatMsToTimeInput(activeCycle.startTime);
-        }
+        setTimeSelectValuesFromMs('editCycle', activeCycle.startTime, false);
         activeCycleEditBox.classList.remove('hidden');
         if (targetInp) targetInp.focus();
       } else {
@@ -636,11 +717,9 @@ function setupEventListeners() {
 
       const targetInp = document.getElementById('editCycleTargetVesInput');
       const addInp = document.getElementById('addCycleExtraVesInput');
-      const timeInp = document.getElementById('editCycleStartTimeInput');
 
       const rawTargetStr = targetInp ? targetInp.value.trim() : '';
       const rawAddStr = addInp ? addInp.value.trim() : '';
-      const rawTimeStr = timeInp ? timeInp.value.trim() : '';
 
       const baseTarget = rawTargetStr !== ''
         ? parseFlexibleVesAmount(rawTargetStr)
@@ -648,10 +727,10 @@ function setupEventListeners() {
       const extraVes = rawAddStr !== '' ? parseFlexibleVesAmount(rawAddStr) : 0;
       const finalTargetVes = baseTarget + extraVes;
 
-      const currentFormattedTime = formatMsToTimeInput(activeCycle.startTime);
+      const selectedStartMs = getTimeSelectMs('editCycle', activeCycle.startTime);
       let newStartMs = null;
-      if (rawTimeStr && rawTimeStr !== currentFormattedTime) {
-        newStartMs = parseTodayTimeInputToMs(rawTimeStr, activeCycle.startTime);
+      if (selectedStartMs > 0 && Math.abs(selectedStartMs - Number(activeCycle.startTime || 0)) >= 1000) {
+        newStartMs = selectedStartMs;
       }
 
       btnSaveCycleEdits.disabled = true;
@@ -1545,6 +1624,10 @@ function renderHistoryTable() {
         ? `<button class="btn-chip btn-chip-disabled" disabled title="Hay un ciclo en curso. Finalízalo antes de ver ciclos anteriores en pantalla">🔒 En ciclo</button>`
         : `<button class="btn-chip" onclick="viewSavedCycle('${c.id}')">👁️ Ver</button>`;
 
+      const editVesBtn = isAdmin
+        ? `<button type="button" class="btn-edit-ves-inline" onclick="editSavedCycleVes('${c.id}')" title="Editar VES Pagados si lo escribiste mal y recalcular todo el ciclo">✏️</button>`
+        : '';
+
       const delBtn = isAdmin
         ? `<button class="btn-chip" onclick="deleteSavedCycle('${c.id}')" title="Eliminar ciclo">🗑️</button>`
         : '';
@@ -1557,7 +1640,9 @@ function renderHistoryTable() {
           <td>${formatDateTime(c.endTime)}</td>
           <td><span class="badge badge-banesco">${escapeHtml(c.payMethod || 'Banesco')}</span></td>
           <td class="text-center">${s.orderCount || 0}</td>
-          <td class="text-right text-gold"><strong>${formatVes(s.totalVes)}</strong></td>
+          <td class="text-right text-gold" style="white-space: nowrap;">
+            <strong>${formatVes(s.totalVes)}</strong>${editVesBtn}
+          </td>
           <td class="text-right">${formatUsdt(s.totalUsdtGross)}</td>
           <td class="text-right text-danger">${fmtCommUsdt.format(s.totalCommissionUsdt || 0)} USDT</td>
           <td class="text-right text-success"><strong>${formatUsdt(s.totalUsdtNet)}</strong></td>
@@ -1577,6 +1662,40 @@ function renderHistoryTable() {
     })
     .join('');
 }
+
+// Editar VES Pagados de un ciclo guardado en el historial y recalcular todo el ciclo
+window.editSavedCycleVes = async function (cycleId) {
+  const found = (state.cycleHistory || []).find((c) => c.id === cycleId);
+  if (!found) return;
+
+  const currentVes = Number((found.summary && found.summary.totalVes) || found.targetVes || 0);
+  const rawInput = prompt(
+    `Editar VES Pagados del ciclo "${found.name}":\n\nIngresa el monto correcto en Bs. para recalcular automáticamente USDT Bruto, Comisión Binance, USDT Netos, Comisión de Servicio y Tasa:`,
+    fmtVes.format(currentVes)
+  );
+  if (rawInput === null) return;
+
+  const newTotalVes = parseFlexibleVesAmount(rawInput);
+  if (!newTotalVes || newTotalVes <= 0) {
+    showAlert('⚠️ Ingresa un monto en Bs. válido mayor a 0.', 'info');
+    return;
+  }
+
+  try {
+    const res = await apiFetch('/api/cycle/history-update', {
+      method: 'POST',
+      body: JSON.stringify({ cycleId, totalVes: newTotalVes })
+    });
+    state.cycleHistory = res.cycleHistory || state.cycleHistory;
+    if (state.viewingHistoryCycle && state.viewingHistoryCycle.id === cycleId && res.updatedCycle) {
+      state.viewingHistoryCycle = res.updatedCycle;
+    }
+    renderAll();
+    showAlert(`✅ ${res.message || 'VES Pagados actualizado y ciclo recalculado.'}`, 'success');
+  } catch (err) {
+    showAlert(`❌ Error actualizando VES Pagados: ${err.message}`, 'error');
+  }
+};
 
 // Ver el detalle de un ciclo guardado en el historial (solo permitido cuando no hay ciclos corriendo)
 window.viewSavedCycle = function (cycleId) {

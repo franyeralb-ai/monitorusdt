@@ -194,8 +194,17 @@ function loadData() {
             })
           : [];
 
+        const fixedStart = Number(cycle.startTime || cycle.createdAt || 0);
+        let fixedName = cycle.name;
+        if (fixedStart > 0) {
+          const datePart = `${new Date(fixedStart).toLocaleDateString('es-VE', { timeZone: 'America/Caracas' })} ${new Date(fixedStart).toLocaleTimeString('es-VE', { timeZone: 'America/Caracas', hour: '2-digit', minute: '2-digit' })}`;
+          const cName = cycle.clientName && cycle.clientName !== 'General' ? cycle.clientName : '';
+          fixedName = cName ? `${cName} (${datePart})` : `Ciclo ${datePart}`;
+        }
+
         return {
           ...cycle,
+          name: fixedName,
           summary: {
             ...s,
             totalUsdtNet,
@@ -1456,7 +1465,7 @@ const server = http.createServer(async (req, res) => {
       // Actualizar hora de inicio del ciclo del día de hoy si fue modificada
       if (body.startTime !== undefined && Number(body.startTime) > 0) {
         const newStart = Number(body.startTime);
-        if (Math.abs(newStart - Number(targetCycle.startTime || 0)) >= 30000) {
+        if (Math.abs(newStart - Number(targetCycle.startTime || 0)) >= 1000) {
           targetCycle.startTime = newStart;
           // Al cambiar manualmente la hora de inicio, limpiar snapshot previo para incluir las órdenes desde esa hora exacta
           targetCycle.preExistingCompletedIds = [];
@@ -1614,6 +1623,211 @@ const server = http.createServer(async (req, res) => {
       saveData(data);
       return sendJson(res, 200, {
         ok: true,
+        cycleHistory: ws.cycleHistory
+      });
+    }
+
+    // 7b. Editar VES Pagados de un ciclo guardado en el historial y recalcular todos sus montos
+    if (req.method === 'POST' && pathname === '/api/cycle/history-update') {
+      const body = await readJsonBody(req);
+      const cycleId = String(body.cycleId || '').trim();
+      const newTotalVes = Number(body.totalVes);
+
+      if (!cycleId || !Number.isFinite(newTotalVes) || newTotalVes <= 0) {
+        return sendJson(res, 400, { ok: false, error: 'Ingresa un monto válido en Bs. mayor a 0.' });
+      }
+
+      const data = loadData();
+      const ws = getWorkspace(data, authSession);
+      const targetCycle = (ws.cycleHistory || []).find((c) => c.id === cycleId);
+
+      if (!targetCycle) {
+        return sendJson(res, 404, { ok: false, error: 'Ciclo no encontrado en el historial.' });
+      }
+
+      const prevSummary = targetCycle.summary || {};
+      const prevOrders = Array.isArray(targetCycle.orders) ? targetCycle.orders : [];
+
+      // 1) Restaurar órdenes si alguna había sido recortada (isCappedToTarget)
+      const uncappedOrders = prevOrders.map((o) => {
+        if (o.isCappedToTarget && Number(o.originalTotalVes) > 0 && Number(o.totalVes) > 0) {
+          const restoreRatio = Number(o.originalTotalVes) / Number(o.totalVes);
+          const amt = Number(o.amountUsdt || 0) * restoreRatio;
+          const comm = Number(o.commissionUsdt || 0) * restoreRatio;
+          const net = Math.max(0, amt - comm);
+          const uPrice = Number(o.unitPrice || prevSummary.avgRateGross || 0);
+          const myComm = net * 0.00425;
+          return {
+            ...o,
+            totalVes: Number(o.originalTotalVes),
+            amountUsdt: amt,
+            commissionUsdt: comm,
+            commissionVes: comm * uPrice,
+            netUsdt: net,
+            clientFeeUsdt: myComm,
+            clientFeeVes: myComm * uPrice,
+            myCommissionUsdt: myComm,
+            myCommissionVes: myComm * uPrice,
+            clientUsdt: Math.max(0, net - myComm),
+            isCappedToTarget: false
+          };
+        }
+        return o;
+      });
+
+      const uncappedSumVes = uncappedOrders.reduce((acc, o) => acc + Number(o.totalVes || 0), 0);
+      let candidateOrders = [...uncappedOrders];
+
+      // 2) Si el nuevo monto es mayor que las órdenes guardadas y hay API configurada, consultar Binance en la ventana del ciclo
+      if (newTotalVes > uncappedSumVes + 0.01 && ws.config.apiKey && ws.config.secretKey && targetCycle.startTime) {
+        try {
+          const fetchStart = Number(targetCycle.startTime) - 45 * 60 * 1000;
+          const fetchEnd = Math.max(
+            Number(targetCycle.endTime || targetCycle.startTime) + 2 * 60 * 60 * 1000,
+            Number(targetCycle.startTime) + 4 * 60 * 60 * 1000
+          );
+          const rawList = await fetchC2CBuyOrders({
+            startTime: fetchStart,
+            endTime: fetchEnd,
+            apiKey: ws.config.apiKey,
+            secretKey: ws.config.secretKey
+          });
+          const byNo = new Map();
+          for (const o of uncappedOrders) {
+            if (o && o.orderNumber) byNo.set(String(o.orderNumber), o);
+          }
+          for (const raw of rawList) {
+            const norm = normalizeOrder(raw);
+            if (!norm.payMethodName || norm.payMethodName === 'No especificado') {
+              const cachedMethod = data.orderPayMethodCache && data.orderPayMethodCache[norm.orderNumber];
+              if (cachedMethod) norm.payMethodName = cachedMethod;
+            }
+            if (!byNo.has(norm.orderNumber)) {
+              byNo.set(norm.orderNumber, norm);
+            }
+          }
+          candidateOrders = Array.from(byNo.values());
+        } catch (err) {
+          console.warn('No se pudo ampliar órdenes desde Binance para recalcular historial:', err.message);
+        }
+      }
+
+      // 3) Construir resumen aplicando el nuevo tope newTotalVes sobre las órdenes del ciclo
+      let built = buildOrderSummary(candidateOrders, {
+        startTime: targetCycle.startTime,
+        endTime: Math.max(Number(targetCycle.endTime || 0), Number(targetCycle.startTime || 0) + 4 * 60 * 60 * 1000),
+        payMethodFilter: targetCycle.payMethod || 'Banesco',
+        assetFilter: 'USDT',
+        fiatFilter: 'VES',
+        includePaidPending: true,
+        preExistingCompletedIds: targetCycle.preExistingCompletedIds || [],
+        targetVes: newTotalVes
+      });
+
+      // Si las órdenes candidato eran las ya guardadas en el ciclo pero tenían marcas de tiempo fuera de ventana,
+      // asegurar que al menos se procesen las órdenes propias del ciclo
+      if (built.orders.length === 0 && uncappedOrders.length > 0) {
+        built = buildOrderSummary(uncappedOrders, {
+          startTime: 0,
+          endTime: Date.now() + 365 * 24 * 60 * 60 * 1000,
+          payMethodFilter: 'ALL',
+          assetFilter: 'USDT',
+          fiatFilter: 'VES',
+          includePaidPending: true,
+          preExistingCompletedIds: [],
+          targetVes: newTotalVes
+        });
+      }
+
+      let finalOrders = built.orders;
+      let finalSummary = built.summary;
+
+      // 4) Si aún así la suma de órdenes es menor que el nuevo VES Pagados indicado (o no había órdenes suficientes),
+      // recalcular proporcionalmente con la tasa promedio y comisión del ciclo para que VES Pagados sea exactamente newTotalVes
+      if (Math.abs(Number(finalSummary.totalVes || 0) - newTotalVes) > 0.01) {
+        const baseVes = Number(finalSummary.totalVes || prevSummary.totalVes || 0);
+        const avgRateGross = Number(
+          finalSummary.avgRateGross ||
+          prevSummary.avgRateGross ||
+          (uncappedOrders[0] && uncappedOrders[0].unitPrice) ||
+          0
+        );
+        const prevGrossUsdt = Number(finalSummary.totalUsdtGross || prevSummary.totalUsdtGross || 0);
+        const prevCommUsdt = Number(finalSummary.totalCommissionUsdt || prevSummary.totalCommissionUsdt || 0);
+        const commRate = prevGrossUsdt > 0 ? (prevCommUsdt / prevGrossUsdt) : 0;
+
+        if (baseVes > 0 && finalOrders.length > 0) {
+          const scale = newTotalVes / baseVes;
+          finalOrders = finalOrders.map((o) => {
+            const scaledVes = Number(o.totalVes || 0) * scale;
+            const uPrice = Number(o.unitPrice || avgRateGross || 1);
+            const scaledAmt = uPrice > 0 ? scaledVes / uPrice : Number(o.amountUsdt || 0) * scale;
+            const scaledComm = Number(o.commissionUsdt || 0) * scale;
+            const scaledNet = Math.max(0, scaledAmt - scaledComm);
+            const scaledMyComm = scaledNet * 0.00425;
+            return {
+              ...o,
+              totalVes: scaledVes,
+              amountUsdt: scaledAmt,
+              commissionUsdt: scaledComm,
+              commissionVes: scaledComm * uPrice,
+              netUsdt: scaledNet,
+              clientFeeUsdt: scaledMyComm,
+              clientFeeVes: scaledMyComm * uPrice,
+              myCommissionUsdt: scaledMyComm,
+              myCommissionVes: scaledMyComm * uPrice,
+              clientUsdt: Math.max(0, scaledNet - scaledMyComm)
+            };
+          });
+        }
+
+        const totalUsdtGross = avgRateGross > 0 ? newTotalVes / avgRateGross : 0;
+        const totalCommissionUsdt = totalUsdtGross * commRate;
+        const totalCommissionVes = totalCommissionUsdt * avgRateGross;
+        const totalUsdtNet = Math.max(0, totalUsdtGross - totalCommissionUsdt);
+        const avgRateNet = totalUsdtNet > 0 ? newTotalVes / totalUsdtNet : 0;
+        const totalMyCommissionUsdt = totalUsdtNet * 0.00425;
+        const totalMyCommissionVes = totalMyCommissionUsdt * avgRateGross;
+        const totalClientFeeUsdt = totalMyCommissionUsdt;
+        const totalClientFeeVes = totalMyCommissionVes;
+        const totalClientUsdt = Math.max(0, totalUsdtNet - totalMyCommissionUsdt);
+        const avgRateClient = totalClientUsdt > 0 ? newTotalVes / totalClientUsdt : 0;
+
+        finalSummary = {
+          ...prevSummary,
+          ...finalSummary,
+          orderCount: finalOrders.length,
+          completedCount: finalOrders.filter((o) => o.isCompleted).length,
+          paidPendingCount: finalOrders.filter((o) => !o.isCompleted).length,
+          totalVes: newTotalVes,
+          totalUsdtGross,
+          totalUsdtNet,
+          totalCommissionUsdt,
+          totalCommissionVes,
+          totalClientFeeUsdt,
+          totalClientFeeVes,
+          totalMyCommissionUsdt,
+          totalMyCommissionVes,
+          totalClientUsdt,
+          avgRateGross,
+          avgRateNet,
+          avgRateClient,
+          targetVes: newTotalVes,
+          remainingVes: 0
+        };
+      }
+
+      targetCycle.targetVes = newTotalVes;
+      targetCycle.summary = finalSummary;
+      targetCycle.orders = finalOrders;
+      targetCycle.updatedAt = Date.now();
+
+      saveData(data);
+
+      return sendJson(res, 200, {
+        ok: true,
+        message: `VES Pagados actualizado a Bs. ${newTotalVes.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} y ciclo recalculado correctamente.`,
+        updatedCycle: targetCycle,
         cycleHistory: ws.cycleHistory
       });
     }

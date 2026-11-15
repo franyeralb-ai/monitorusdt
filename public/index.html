@@ -518,9 +518,25 @@
             <label for="cycleTargetVesInput">Monto de Bs. a Comprar para este Cliente</label>
             <input type="text" inputmode="decimal" id="cycleTargetVesInput" placeholder="Ej: 250000 (Dejar vacío para sin límite)" autocomplete="off" />
           </div>
-          <div class="form-group" style="min-width: 195px;">
-            <label for="cycleStartTimeInput">Hora de Inicio Hoy (Opcional)</label>
-            <input type="time" id="cycleStartTimeInput" title="Déjalo vacío para iniciar desde este instante, o selecciona a qué hora de hoy comenzó si olvidaste iniciarlo a tiempo" />
+          <div class="form-group">
+            <label for="cycleStartHourSelect">🕒 Hora de Inicio Hoy (Opcional)</label>
+            <div class="time-select-group" title="Elige la hora, minuto y segundo de hoy sin escribir, o déjalo en 'Ahora' para iniciar en vivo">
+              <select id="cycleStartHourSelect" class="time-select time-select-hour">
+                <option value="">⚡ Ahora</option>
+              </select>
+              <span class="time-sep">:</span>
+              <select id="cycleStartMinSelect" class="time-select" disabled>
+                <option value="00">00m</option>
+              </select>
+              <span class="time-sep">:</span>
+              <select id="cycleStartSecSelect" class="time-select" disabled>
+                <option value="00">00s</option>
+              </select>
+              <select id="cycleStartAmPmSelect" class="time-select time-select-ampm" disabled>
+                <option value="AM">a. m.</option>
+                <option value="PM">p. m.</option>
+              </select>
+            </div>
           </div>
           <button type="button" class="btn btn-secondary" id="btnQuickOpenClients">
             ➕ Nuevo Cliente
@@ -580,9 +596,19 @@
               <label for="addCycleExtraVesInput">➕ O Sumar Bs. Adicionales (Si el cliente mandó más)</label>
               <input type="text" inputmode="decimal" id="addCycleExtraVesInput" placeholder="Ej: 2000000 (Se suma al total actual)" autocomplete="off" />
             </div>
-            <div class="form-group" style="min-width: 190px;">
-              <label for="editCycleStartTimeInput">🕒 Hora de Inicio (Hoy)</label>
-              <input type="time" id="editCycleStartTimeInput" title="Cambia la hora de inicio del día de hoy si olvidaste iniciar el ciclo a tiempo" />
+            <div class="form-group">
+              <label for="editCycleHourSelect">🕒 Hora de Inicio (Hoy)</label>
+              <div class="time-select-group" title="Selecciona la hora, minuto y segundo de inicio de hoy">
+                <select id="editCycleHourSelect" class="time-select time-select-hour"></select>
+                <span class="time-sep">:</span>
+                <select id="editCycleMinSelect" class="time-select"></select>
+                <span class="time-sep">:</span>
+                <select id="editCycleSecSelect" class="time-select"></select>
+                <select id="editCycleAmPmSelect" class="time-select time-select-ampm">
+                  <option value="AM">a. m.</option>
+                  <option value="PM">p. m.</option>
+                </select>
+              </div>
             </div>
             <div style="display: flex; gap: 8px;">
               <button type="button" class="btn btn-primary" id="btnSaveCycleEdits">
