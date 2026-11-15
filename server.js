@@ -151,7 +151,8 @@ function loadData() {
       activeCycles[methodKey] = parsed.activeCycle;
     }
 
-    // Recalcular ciclos guardados para que reflejen el esquema donde el servicio asume la comisión de Binance
+    // Recalcular ciclos guardados para que reflejen el esquema donde el cliente cubre la comisión de Binance
+    // y la comisión de servicio (0.425% sobre USDT Netos) queda íntegra para el operador
     const upgradeSavedCycles = (historyList) => {
       if (!Array.isArray(historyList)) return [];
       return historyList.map((cycle) => {
@@ -159,33 +160,36 @@ function loadData() {
         const s = cycle.summary;
         const totalVes = Number(s.totalVes || 0);
         const totalUsdtGross = Number(s.totalUsdtGross || 0);
-        const totalUsdtNet = Number(s.totalUsdtNet || 0);
         const totalCommissionUsdt = Number(s.totalCommissionUsdt || 0);
         const totalCommissionVes = Number(s.totalCommissionVes || 0);
+        const totalUsdtNet = totalUsdtGross > 0
+          ? Math.max(0, totalUsdtGross - totalCommissionUsdt)
+          : Number(s.totalUsdtNet || 0);
         const avgRateGross = totalUsdtGross > 0 ? totalVes / totalUsdtGross : Number(s.avgRateGross || 0);
         const avgRateNet = totalUsdtNet > 0 ? totalVes / totalUsdtNet : Number(s.avgRateNet || 0);
 
-        const totalClientFeeUsdt = totalUsdtGross * 0.00425;
-        const totalClientFeeVes = totalClientFeeUsdt * avgRateGross;
-        const totalClientUsdt = Math.max(0, totalUsdtGross - totalClientFeeUsdt);
-        const totalMyCommissionUsdt = totalClientFeeUsdt - totalCommissionUsdt;
+        const totalMyCommissionUsdt = totalUsdtNet * 0.00425;
         const totalMyCommissionVes = totalMyCommissionUsdt * avgRateGross;
+        const totalClientFeeUsdt = totalMyCommissionUsdt;
+        const totalClientFeeVes = totalMyCommissionVes;
+        const totalClientUsdt = Math.max(0, totalUsdtNet - totalMyCommissionUsdt);
         const avgRateClient = totalClientUsdt > 0 ? totalVes / totalClientUsdt : 0;
 
         const updatedOrders = Array.isArray(cycle.orders)
           ? cycle.orders.map((o) => {
               const amt = Number(o.amountUsdt || 0);
               const comm = Number(o.commissionUsdt || 0);
+              const net = Math.max(0, amt - comm);
               const uPrice = Number(o.unitPrice || avgRateGross || 0);
-              const cFeeUsdt = amt * 0.00425;
-              const myCommUsdt = cFeeUsdt - comm;
+              const myCommUsdt = net * 0.00425;
               return {
                 ...o,
-                clientFeeUsdt: cFeeUsdt,
-                clientFeeVes: cFeeUsdt * uPrice,
+                netUsdt: net,
+                clientFeeUsdt: myCommUsdt,
+                clientFeeVes: myCommUsdt * uPrice,
                 myCommissionUsdt: myCommUsdt,
                 myCommissionVes: myCommUsdt * uPrice,
-                clientUsdt: Math.max(0, amt - cFeeUsdt)
+                clientUsdt: Math.max(0, net - myCommUsdt)
               };
             })
           : [];
@@ -194,6 +198,7 @@ function loadData() {
           ...cycle,
           summary: {
             ...s,
+            totalUsdtNet,
             totalClientFeeUsdt,
             totalClientFeeVes,
             totalMyCommissionUsdt,
@@ -505,15 +510,16 @@ function normalizeOrder(rawOrder, serviceFeePercent = 0.425) {
   const netUsdt = Math.max(0, amountUsdt - commissionUsdt);
   const commissionVes = commissionUsdt * unitPrice;
 
-  // El servicio asume la comisión de Binance:
-  // - Al cliente solo se le descuenta el 0.425% sobre los USDT Brutos comprados (amountUsdt).
-  // - La ganancia neta del servicio (myCommissionUsdt) es ese 0.425% menos la comisión retenida por Binance.
+  // El cliente cubre la comisión de Binance y el 0.425% de comisión de servicio:
+  // - Los USDT Netos comprados (netUsdt) ya tienen descontada la comisión de Binance.
+  // - La comisión del servicio (myCommissionUsdt) es el 0.425% íntegro sobre netUsdt.
+  // - Lo que se envía al cliente (clientUsdt) es netUsdt menos el 0.425% de comisión de servicio.
   const feeRate = Number(serviceFeePercent) / 100;
-  const clientFeeUsdt = amountUsdt * feeRate;
-  const clientFeeVes = clientFeeUsdt * unitPrice;
-  const clientUsdt = Math.max(0, amountUsdt - clientFeeUsdt);
-  const myCommissionUsdt = clientFeeUsdt - commissionUsdt;
+  const myCommissionUsdt = netUsdt * feeRate;
   const myCommissionVes = myCommissionUsdt * unitPrice;
+  const clientFeeUsdt = myCommissionUsdt;
+  const clientFeeVes = myCommissionVes;
+  const clientUsdt = Math.max(0, netUsdt - myCommissionUsdt);
 
   const statusRaw = String(rawOrder.orderStatus || '').toUpperCase();
   const isCompleted = statusRaw === 'COMPLETED' || statusRaw === '4';
@@ -645,8 +651,8 @@ function buildOrderSummary(orders, {
         const cappedCommissionUsdt = o.commissionUsdt * ratio;
         const cappedCommissionVes = o.commissionVes * ratio;
         const cappedNetUsdt = o.netUsdt * ratio;
-        const cappedClientFeeUsdt = cappedAmountUsdt * 0.00425;
-        const cappedMyCommUsdt = cappedClientFeeUsdt - cappedCommissionUsdt;
+        const cappedMyCommUsdt = cappedNetUsdt * 0.00425;
+        const cappedClientFeeUsdt = cappedMyCommUsdt;
         cappedList.push({
           ...o,
           totalVes: remainingVes,
@@ -658,7 +664,7 @@ function buildOrderSummary(orders, {
           clientFeeVes: cappedClientFeeUsdt * o.unitPrice,
           myCommissionUsdt: cappedMyCommUsdt,
           myCommissionVes: cappedMyCommUsdt * o.unitPrice,
-          clientUsdt: Math.max(0, cappedAmountUsdt - cappedClientFeeUsdt),
+          clientUsdt: Math.max(0, cappedNetUsdt - cappedMyCommUsdt),
           originalTotalVes: o.totalVes,
           isCappedToTarget: true
         });
@@ -691,14 +697,15 @@ function buildOrderSummary(orders, {
   const avgRateGross = totalUsdtGross > 0 ? totalVes / totalUsdtGross : 0;
   const avgRateNet = totalUsdtNet > 0 ? totalVes / totalUsdtNet : 0;
 
-  // Esquema donde el servicio asume la comisión de Binance:
-  // - Al cliente solo se le descuenta el 0.425% sobre los USDT Brutos comprados (totalUsdtGross).
-  // - La ganancia neta real del servicio (totalMyCommissionUsdt) es ese 0.425% menos la comisión de Binance.
-  const totalClientFeeUsdt = totalUsdtGross * 0.00425;
-  const totalClientFeeVes = totalClientFeeUsdt * avgRateGross;
-  const totalClientUsdt = Math.max(0, totalUsdtGross - totalClientFeeUsdt);
-  const totalMyCommissionUsdt = totalClientFeeUsdt - totalCommissionUsdt;
+  // Esquema donde el cliente cubre la comisión de Binance:
+  // - Los USDT Netos comprados (totalUsdtNet) ya tienen descontada la comisión de Binance.
+  // - La comisión de servicio (totalMyCommissionUsdt) es el 0.425% íntegro sobre totalUsdtNet.
+  // - Al cliente se le envía totalUsdtNet menos ese 0.425% de comisión de servicio.
+  const totalMyCommissionUsdt = totalUsdtNet * 0.00425;
   const totalMyCommissionVes = totalMyCommissionUsdt * avgRateGross;
+  const totalClientFeeUsdt = totalMyCommissionUsdt;
+  const totalClientFeeVes = totalMyCommissionVes;
+  const totalClientUsdt = Math.max(0, totalUsdtNet - totalMyCommissionUsdt);
   const avgRateClient = totalClientUsdt > 0 ? totalVes / totalClientUsdt : 0;
 
   return {
