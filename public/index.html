@@ -497,6 +497,11 @@
               <span>Finalizado: <strong id="completedCycleEndText">--</strong></span>
             </div>
           </div>
+          <div class="cycle-active-actions admin-only" id="completedCycleAdminActions">
+            <button type="button" class="btn btn-secondary" id="btnReopenCompletedCycle" title="Agregar más Bs. o reabrir este ciclo para seguir comprando">
+              ➕ Agregar Más Bs. / Reabrir
+            </button>
+          </div>
         </div>
       </div>
 
@@ -512,6 +517,10 @@
           <div class="form-group flex-1">
             <label for="cycleTargetVesInput">Monto de Bs. a Comprar para este Cliente</label>
             <input type="text" inputmode="decimal" id="cycleTargetVesInput" placeholder="Ej: 250000 (Dejar vacío para sin límite)" autocomplete="off" />
+          </div>
+          <div class="form-group" style="min-width: 195px;">
+            <label for="cycleStartTimeInput">Hora de Inicio Hoy (Opcional)</label>
+            <input type="time" id="cycleStartTimeInput" title="Déjalo vacío para iniciar desde este instante, o selecciona a qué hora de hoy comenzó si olvidaste iniciarlo a tiempo" />
           </div>
           <button type="button" class="btn btn-secondary" id="btnQuickOpenClients">
             ➕ Nuevo Cliente
@@ -548,12 +557,41 @@
           </div>
 
           <div class="cycle-active-actions admin-only" id="adminCycleActions">
+            <button type="button" class="btn btn-secondary" id="btnToggleEditCycle" title="Editar cantidad total de Bs. o cambiar la hora de inicio de hoy">
+              ✏️ Editar Monto / Hora
+            </button>
             <button type="button" class="btn btn-success" id="btnStopCycle">
               ⏹ Finalizar y Guardar Ciclo
             </button>
             <button type="button" class="btn btn-danger-outline" id="btnCancelCycle" title="Descartar ciclo sin guardar">
               🗑️ Descartar
             </button>
+          </div>
+        </div>
+
+        <!-- Panel desplegable para editar monto de Bs. (o sumar más) y hora de inicio del ciclo activo -->
+        <div id="activeCycleEditBox" class="cycle-edit-box hidden admin-only">
+          <div class="form-row align-end" style="margin-bottom: 0;">
+            <div class="form-group flex-1">
+              <label for="editCycleTargetVesInput">Cantidad Total en Bs. (Meta del Ciclo)</label>
+              <input type="text" inputmode="decimal" id="editCycleTargetVesInput" placeholder="Ej: 7250000 (Vacío = Sin límite)" autocomplete="off" />
+            </div>
+            <div class="form-group flex-1">
+              <label for="addCycleExtraVesInput">➕ O Sumar Bs. Adicionales (Si el cliente mandó más)</label>
+              <input type="text" inputmode="decimal" id="addCycleExtraVesInput" placeholder="Ej: 2000000 (Se suma al total actual)" autocomplete="off" />
+            </div>
+            <div class="form-group" style="min-width: 190px;">
+              <label for="editCycleStartTimeInput">🕒 Hora de Inicio (Hoy)</label>
+              <input type="time" id="editCycleStartTimeInput" title="Cambia la hora de inicio del día de hoy si olvidaste iniciar el ciclo a tiempo" />
+            </div>
+            <div style="display: flex; gap: 8px;">
+              <button type="button" class="btn btn-primary" id="btnSaveCycleEdits">
+                💾 Guardar Cambios
+              </button>
+              <button type="button" class="btn btn-outline" id="btnCancelCycleEdits">
+                Cancelar
+              </button>
+            </div>
           </div>
         </div>
       </div>

@@ -801,6 +801,7 @@ input[type="text"],
 input[type="email"],
 input[type="password"],
 input[type="datetime-local"],
+input[type="time"],
 input[type="search"],
 select {
   background-color: var(--bg-input);
@@ -1055,6 +1056,18 @@ select:focus {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 16px;
+}
+
+.cycle-edit-box {
+  margin-top: 12px;
+  padding: 16px 18px;
+  background: #f8fafc;
+  border: 1.5px dashed #93c5fd;
+  border-radius: 12px;
+}
+
+.cycle-edit-box.hidden {
+  display: none;
 }
 
 .pulse-indicator {

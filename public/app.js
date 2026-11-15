@@ -101,6 +101,26 @@ function parseFlexibleVesAmount(rawStr) {
   return Number.isFinite(num) && num > 0 ? num : 0;
 }
 
+function formatMsToTimeInput(ms) {
+  if (!ms) return '';
+  const d = new Date(Number(ms));
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function parseTodayTimeInputToMs(timeStr, baseDateMs = null) {
+  const raw = String(timeStr || '').trim();
+  if (!raw || !raw.includes(':')) return 0;
+  const parts = raw.split(':');
+  const hh = Number(parts[0]);
+  const mm = Number(parts[1]);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm)) return 0;
+  const ref = baseDateMs ? new Date(Number(baseDateMs)) : new Date();
+  const target = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate(), hh, mm, 0, 0);
+  return target.getTime();
+}
+
 function showAlert(message, type = 'info', autoHideMs = 6000) {
   const box = document.getElementById('alertBox');
   box.className = `alert alert-${type}`;
@@ -536,7 +556,15 @@ function setupEventListeners() {
     const payMethod = state.selectedBank;
     const targetVesInput = document.getElementById('cycleTargetVesInput');
     const targetVes = targetVesInput ? parseFlexibleVesAmount(targetVesInput.value) : 0;
-    const payload = { clientId, payMethod, offsetMinutes: 0, targetVes: targetVes > 0 ? targetVes : null };
+    const startTimeInput = document.getElementById('cycleStartTimeInput');
+    const customStartMs = startTimeInput && startTimeInput.value ? parseTodayTimeInputToMs(startTimeInput.value) : 0;
+    const payload = {
+      clientId,
+      payMethod,
+      offsetMinutes: 0,
+      targetVes: targetVes > 0 ? targetVes : null,
+      ...(customStartMs > 0 ? { startTime: customStartMs } : {})
+    };
 
     const btn = document.getElementById('btnStartCycle');
     btn.disabled = true;
@@ -547,6 +575,7 @@ function setupEventListeners() {
         body: JSON.stringify(payload)
       });
       if (targetVesInput) targetVesInput.value = '';
+      if (startTimeInput) startTimeInput.value = '';
       state.activeCycles = res.activeCycles || state.activeCycles;
       state.viewingHistoryCycle = null;
       renderAll();
@@ -558,6 +587,146 @@ function setupEventListeners() {
       btn.disabled = false;
     }
   });
+
+  // Mostrar/ocultar panel de edición rápida del ciclo activo (Monto Bs. / Hora de Inicio)
+  const btnToggleEditCycle = document.getElementById('btnToggleEditCycle');
+  const activeCycleEditBox = document.getElementById('activeCycleEditBox');
+  const btnCancelCycleEdits = document.getElementById('btnCancelCycleEdits');
+  const btnSaveCycleEdits = document.getElementById('btnSaveCycleEdits');
+
+  if (btnToggleEditCycle && activeCycleEditBox) {
+    btnToggleEditCycle.addEventListener('click', () => {
+      const bank = state.selectedBank;
+      const activeCycle = state.activeCycles[bank];
+      if (!activeCycle) return;
+
+      const isHidden = activeCycleEditBox.classList.contains('hidden');
+      if (isHidden) {
+        const targetInp = document.getElementById('editCycleTargetVesInput');
+        const addInp = document.getElementById('addCycleExtraVesInput');
+        const timeInp = document.getElementById('editCycleStartTimeInput');
+        if (targetInp) {
+          targetInp.value = activeCycle.targetVes ? fmtVes.format(Number(activeCycle.targetVes)) : '';
+        }
+        if (addInp) {
+          addInp.value = '';
+        }
+        if (timeInp) {
+          timeInp.value = formatMsToTimeInput(activeCycle.startTime);
+        }
+        activeCycleEditBox.classList.remove('hidden');
+        if (targetInp) targetInp.focus();
+      } else {
+        activeCycleEditBox.classList.add('hidden');
+      }
+    });
+  }
+
+  if (btnCancelCycleEdits && activeCycleEditBox) {
+    btnCancelCycleEdits.addEventListener('click', () => {
+      activeCycleEditBox.classList.add('hidden');
+    });
+  }
+
+  if (btnSaveCycleEdits && activeCycleEditBox) {
+    btnSaveCycleEdits.addEventListener('click', async () => {
+      const bank = state.selectedBank;
+      const activeCycle = state.activeCycles[bank];
+      if (!activeCycle) return;
+
+      const targetInp = document.getElementById('editCycleTargetVesInput');
+      const addInp = document.getElementById('addCycleExtraVesInput');
+      const timeInp = document.getElementById('editCycleStartTimeInput');
+
+      const rawTargetStr = targetInp ? targetInp.value.trim() : '';
+      const rawAddStr = addInp ? addInp.value.trim() : '';
+      const rawTimeStr = timeInp ? timeInp.value.trim() : '';
+
+      const baseTarget = rawTargetStr !== ''
+        ? parseFlexibleVesAmount(rawTargetStr)
+        : (rawAddStr !== '' ? Number(activeCycle.targetVes || 0) : 0);
+      const extraVes = rawAddStr !== '' ? parseFlexibleVesAmount(rawAddStr) : 0;
+      const finalTargetVes = baseTarget + extraVes;
+
+      const currentFormattedTime = formatMsToTimeInput(activeCycle.startTime);
+      let newStartMs = null;
+      if (rawTimeStr && rawTimeStr !== currentFormattedTime) {
+        newStartMs = parseTodayTimeInputToMs(rawTimeStr, activeCycle.startTime);
+      }
+
+      btnSaveCycleEdits.disabled = true;
+      btnSaveCycleEdits.textContent = '⏳ Guardando...';
+
+      try {
+        const res = await apiFetch('/api/cycle/update', {
+          method: 'POST',
+          body: JSON.stringify({
+            payMethod: bank,
+            targetVes: finalTargetVes > 0 ? finalTargetVes : null,
+            ...(newStartMs ? { startTime: newStartMs } : {})
+          })
+        });
+        state.activeCycles = res.activeCycles || state.activeCycles;
+        activeCycleEditBox.classList.add('hidden');
+        renderAll();
+        await syncActiveCycles(true);
+        showAlert(`✅ ${res.message || 'Datos del ciclo actualizados correctamente.'}`, 'success');
+      } catch (err) {
+        showAlert(`❌ Error actualizando el ciclo: ${err.message}`, 'error');
+      } finally {
+        btnSaveCycleEdits.disabled = false;
+        btnSaveCycleEdits.textContent = '💾 Guardar Cambios';
+      }
+    });
+  }
+
+  // Reabrir ciclo finalizado para agregar más Bs. si el cliente envió más
+  const btnReopenCompletedCycle = document.getElementById('btnReopenCompletedCycle');
+  if (btnReopenCompletedCycle) {
+    btnReopenCompletedCycle.addEventListener('click', async () => {
+      const histCycle = state.viewingHistoryCycle;
+      if (!histCycle) return;
+
+      const currentVes = Number((histCycle.summary && histCycle.summary.totalVes) || histCycle.targetVes || 0);
+      const extraRaw = prompt(
+        `El ciclo de "${histCycle.clientName || 'Cliente'}" cerró con ${formatVes(currentVes)}.\n\nIngresa cuántos Bs. ADICIONALES envió el cliente para sumarlos al ciclo (o deja en 0 para indicar el nuevo monto total en el siguiente paso):`,
+        ''
+      );
+      if (extraRaw === null) return;
+
+      let newTargetVes = currentVes;
+      const extraAmount = parseFlexibleVesAmount(extraRaw);
+      if (extraAmount > 0) {
+        newTargetVes = currentVes + extraAmount;
+      } else {
+        const totalRaw = prompt(
+          `Ingresa la nueva Cantidad Total en Bs. para este ciclo (actual: ${formatVes(currentVes)}):`,
+          fmtVes.format(currentVes)
+        );
+        if (totalRaw === null) return;
+        const parsedTotal = parseFlexibleVesAmount(totalRaw);
+        newTargetVes = parsedTotal > 0 ? parsedTotal : 0;
+      }
+
+      try {
+        const res = await apiFetch('/api/cycle/reopen', {
+          method: 'POST',
+          body: JSON.stringify({
+            cycleId: histCycle.id,
+            targetVes: newTargetVes > 0 ? newTargetVes : null
+          })
+        });
+        state.activeCycles = res.activeCycles || state.activeCycles;
+        state.cycleHistory = res.cycleHistory || state.cycleHistory;
+        state.viewingHistoryCycle = null;
+        renderAll();
+        await syncActiveCycles(true);
+        showAlert(`▶️ Ciclo reabierto con nueva meta de ${newTargetVes > 0 ? formatVes(newTargetVes) : 'Sin límite'}.`, 'success');
+      } catch (err) {
+        showAlert(`❌ No se pudo reabrir el ciclo: ${err.message}`, 'error');
+      }
+    });
+  }
 
   // Finalizar y Guardar Ciclo de la pestaña actual
   document.getElementById('btnStopCycle').addEventListener('click', async () => {
@@ -634,6 +803,8 @@ function setupEventListeners() {
 function switchBankTab(bankName) {
   state.selectedBank = bankName;
   state.viewingHistoryCycle = null;
+  const editBox = document.getElementById('activeCycleEditBox');
+  if (editBox) editBox.classList.add('hidden');
   renderAll();
 }
 
@@ -1124,10 +1295,16 @@ function renderCycleControlCard() {
     document.getElementById('activeCycleElapsed').textContent = formatElapsed(activeCycle.startTime);
   } else {
     activeView.classList.add('hidden');
+    const editBox = document.getElementById('activeCycleEditBox');
+    if (editBox) editBox.classList.add('hidden');
     const histCycle = state.viewingHistoryCycle;
 
     if (histCycle && completedBanner) {
       completedBanner.classList.remove('hidden');
+      const completedAdminActs = document.getElementById('completedCycleAdminActions');
+      if (completedAdminActs) {
+        completedAdminActs.classList.toggle('hidden', !isAdmin);
+      }
       const hs = histCycle.summary || {};
       const totalNet = Number(hs.totalUsdtNet || 0);
       const myComm = hs.totalMyCommissionUsdt !== undefined ? Number(hs.totalMyCommissionUsdt) : totalNet * 0.00425;

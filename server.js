@@ -1385,7 +1385,7 @@ const server = http.createServer(async (req, res) => {
       const foundClient = (ws.clients || []).find((c) => c.id === clientId);
       const clientName = foundClient ? foundClient.name : 'General';
 
-      const datePart = `${new Date(startTime).toLocaleDateString('es-VE')} ${new Date(startTime).toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' })}`;
+      const datePart = `${new Date(startTime).toLocaleDateString('es-VE', { timeZone: 'America/Caracas' })} ${new Date(startTime).toLocaleTimeString('es-VE', { timeZone: 'America/Caracas', hour: '2-digit', minute: '2-digit' })}`;
       const name = foundClient ? `${foundClient.name} (${datePart})` : `Ciclo ${datePart}`;
 
       let preExistingCompletedIds = [];
@@ -1428,6 +1428,122 @@ const server = http.createServer(async (req, res) => {
         message: `Ciclo de ${payMethod} iniciado para ${clientName}.`,
         activeCycle: newCycle,
         activeCycles: ws.activeCycles
+      });
+    }
+
+    // 4b. Editar la cantidad total de Bs. a comprar (targetVes) y/o la hora de inicio (startTime) de un ciclo activo
+    if (req.method === 'POST' && pathname === '/api/cycle/update') {
+      const body = await readJsonBody(req);
+      const data = loadData();
+      const ws = getWorkspace(data, authSession);
+      const payMethod = (body.payMethod || 'Banesco').trim();
+      const targetCycle = ws.activeCycles[payMethod];
+
+      if (!targetCycle) {
+        return sendJson(res, 400, { ok: false, error: `No hay ningún ciclo activo para ${payMethod}.` });
+      }
+
+      // Actualizar cantidad total de Bs. (targetVes) o sumar Bs. adicionales (addVes)
+      if (body.targetVes !== undefined) {
+        const newTarget = Number(body.targetVes) || 0;
+        targetCycle.targetVes = newTarget > 0 ? newTarget : null;
+      }
+      if (body.addVes !== undefined && Number(body.addVes) > 0) {
+        const currentTarget = Number(targetCycle.targetVes || 0);
+        targetCycle.targetVes = currentTarget + Number(body.addVes);
+      }
+
+      // Actualizar hora de inicio del ciclo del día de hoy si fue modificada
+      if (body.startTime !== undefined && Number(body.startTime) > 0) {
+        const newStart = Number(body.startTime);
+        if (Math.abs(newStart - Number(targetCycle.startTime || 0)) >= 30000) {
+          targetCycle.startTime = newStart;
+          // Al cambiar manualmente la hora de inicio, limpiar snapshot previo para incluir las órdenes desde esa hora exacta
+          targetCycle.preExistingCompletedIds = [];
+          const datePart = `${new Date(newStart).toLocaleDateString('es-VE', { timeZone: 'America/Caracas' })} ${new Date(newStart).toLocaleTimeString('es-VE', { timeZone: 'America/Caracas', hour: '2-digit', minute: '2-digit' })}`;
+          const cName = targetCycle.clientName && targetCycle.clientName !== 'General' ? targetCycle.clientName : '';
+          targetCycle.name = cName ? `${cName} (${datePart})` : `Ciclo ${datePart}`;
+        }
+      }
+
+      targetCycle.updatedAt = Date.now();
+      saveData(data);
+
+      return sendJson(res, 200, {
+        ok: true,
+        message: `Ciclo activo de ${payMethod} actualizado correctamente.`,
+        activeCycle: targetCycle,
+        activeCycles: ws.activeCycles
+      });
+    }
+
+    // 4c. Reabrir un ciclo finalizado (ej: si el cliente envió más Bs. después de haberse completado el 100%)
+    if (req.method === 'POST' && pathname === '/api/cycle/reopen') {
+      const body = await readJsonBody(req);
+      const data = loadData();
+      const ws = getWorkspace(data, authSession);
+      const cycleId = String(body.cycleId || '').trim();
+
+      const idx = (ws.cycleHistory || []).findIndex((c) => c.id === cycleId);
+      if (idx === -1) {
+        return sendJson(res, 404, { ok: false, error: 'Ciclo no encontrado en el historial.' });
+      }
+
+      const foundCycle = ws.cycleHistory[idx];
+      const payMethod = foundCycle.payMethod || 'Banesco';
+      if (ws.activeCycles[payMethod]) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: `Ya hay un ciclo activo en ${payMethod}. Finalízalo o descártalo antes de reabrir este ciclo.`
+        });
+      }
+
+      let updatedTargetVes = foundCycle.targetVes || (foundCycle.summary && foundCycle.summary.totalVes) || null;
+      if (body.targetVes !== undefined) {
+        const n = Number(body.targetVes) || 0;
+        updatedTargetVes = n > 0 ? n : null;
+      }
+      if (body.addVes !== undefined && Number(body.addVes) > 0) {
+        updatedTargetVes = Number(updatedTargetVes || 0) + Number(body.addVes);
+      }
+
+      let updatedStartTime = foundCycle.startTime;
+      let updatedPreExisting = foundCycle.preExistingCompletedIds || [];
+      let updatedName = foundCycle.name;
+      if (body.startTime !== undefined && Number(body.startTime) > 0) {
+        const newStart = Number(body.startTime);
+        if (Math.abs(newStart - Number(foundCycle.startTime || 0)) >= 30000) {
+          updatedStartTime = newStart;
+          updatedPreExisting = [];
+          const datePart = `${new Date(newStart).toLocaleDateString('es-VE', { timeZone: 'America/Caracas' })} ${new Date(newStart).toLocaleTimeString('es-VE', { timeZone: 'America/Caracas', hour: '2-digit', minute: '2-digit' })}`;
+          const cName = foundCycle.clientName && foundCycle.clientName !== 'General' ? foundCycle.clientName : '';
+          updatedName = cName ? `${cName} (${datePart})` : `Ciclo ${datePart}`;
+        }
+      }
+
+      const reopenedCycle = {
+        id: foundCycle.id,
+        name: updatedName,
+        clientId: foundCycle.clientId || null,
+        clientName: foundCycle.clientName || 'General',
+        targetVes: updatedTargetVes,
+        startTime: updatedStartTime,
+        payMethod,
+        preExistingCompletedIds: updatedPreExisting,
+        createdAt: foundCycle.createdAt || foundCycle.startTime,
+        updatedAt: Date.now()
+      };
+
+      ws.cycleHistory.splice(idx, 1);
+      ws.activeCycles[payMethod] = reopenedCycle;
+      saveData(data);
+
+      return sendJson(res, 200, {
+        ok: true,
+        message: `Ciclo de ${payMethod} reabierto y actualizado correctamente.`,
+        activeCycle: reopenedCycle,
+        activeCycles: ws.activeCycles,
+        cycleHistory: ws.cycleHistory
       });
     }
 
