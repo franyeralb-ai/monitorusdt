@@ -8,8 +8,11 @@ const state = {
   hasCredentials: false,
   pingMs: 0,
   fundingBalance: null,
+  defaultServiceFeePercent: 0.425,
   selectedBank: 'Banesco', // 'Banesco' | 'Banco de Venezuela'
   merchants: [],
+  shareableOperators: [],
+  sharingClientId: null,
   clients: [],
   activeCycles: {
     'Banesco': null,
@@ -19,12 +22,61 @@ const state = {
     'Banesco': null,
     'Banco de Venezuela': null
   },
+  clientActiveCyclesList: [], // Para rol CLIENT: lista de ciclos activos independientes en todos los comerciantes
+  selectedClientCycleKey: null, // Clave `${operatorId}::${bank}` seleccionada por el cliente
   cycleHistory: [],
   viewingHistoryCycle: null, // Si no hay ciclo activo en la pestaña actual y el usuario inspecciona uno del historial
   isSyncing: false,
   timerInterval: null,
   autoRefreshInterval: null
 };
+
+const ALLOWED_FEE_PERCENTS = [0.425, 0.325, 0.2];
+
+function normalizeFeePercent(val, fallback = 0.425) {
+  const num = Number(val);
+  if (Number.isFinite(num)) {
+    const found = ALLOWED_FEE_PERCENTS.find((f) => Math.abs(f - num) < 1e-6);
+    if (found !== undefined) return found;
+  }
+  const fb = Number(fallback);
+  const foundFb = ALLOWED_FEE_PERCENTS.find((f) => Math.abs(f - fb) < 1e-6);
+  return foundFb !== undefined ? foundFb : 0.425;
+}
+
+function getActiveClientEntry() {
+  if (state.userRole !== 'CLIENT') return null;
+  const list = state.clientActiveCyclesList || [];
+  if (list.length === 0) return null;
+  if (state.selectedClientCycleKey) {
+    const exact = list.find((e) => e.key === state.selectedClientCycleKey);
+    if (exact) return exact;
+  }
+  return list[0];
+}
+
+function getCurrentActiveCycle() {
+  if (state.userRole === 'CLIENT') {
+    const entry = getActiveClientEntry();
+    return entry ? entry.cycle : null;
+  }
+  return state.activeCycles[state.selectedBank] || null;
+}
+
+function getCurrentActiveData() {
+  if (state.userRole === 'CLIENT') {
+    const entry = getActiveClientEntry();
+    return (entry && entry.data) ? entry.data : {};
+  }
+  return state.cyclesData[state.selectedBank] || {};
+}
+
+function hasAnyActiveCycle() {
+  if (state.userRole === 'CLIENT') {
+    return (state.clientActiveCyclesList || []).length > 0;
+  }
+  return Boolean(state.activeCycles['Banesco'] || state.activeCycles['Banco de Venezuela']);
+}
 
 // Formateadores numéricos (2 decimales para VES, USDT y Comisiones)
 const fmtVes = new Intl.NumberFormat('es-VE', {
@@ -452,6 +504,21 @@ function setupEventListeners() {
     state.userName = '';
     state.clientId = null;
     state.merchantId = null;
+    state.clients = [];
+    state.shareableOperators = [];
+    state.sharingClientId = null;
+    state.activeCycles = { 'Banesco': null, 'Banco de Venezuela': null };
+    state.cyclesData = { 'Banesco': null, 'Banco de Venezuela': null };
+    state.clientActiveCyclesList = [];
+    state.selectedClientCycleKey = null;
+    state.cycleHistory = [];
+    state.viewingHistoryCycle = null;
+    const cmw = document.getElementById('clientMultiCyclesWrap');
+    if (cmw) cmw.classList.add('hidden');
+    const scb = document.getElementById('shareClientBox');
+    if (scb) scb.classList.add('hidden');
+    const mcp = document.getElementById('mergeCyclesPanel');
+    if (mcp) mcp.classList.add('hidden');
     showLoginScreen();
   });
 
@@ -515,7 +582,7 @@ function setupEventListeners() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   });
 
-  // Crear nuevo usuario Cliente (Solo ADMIN)
+  // Crear nuevo usuario Cliente (ADMIN y COMERCIANTES)
   document.getElementById('createClientForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const nameInput = document.getElementById('inputClientName');
@@ -531,14 +598,50 @@ function setupEventListeners() {
         body: JSON.stringify({ name, password })
       });
       state.clients = res.clients || [];
+      if (res.shareableOperators) state.shareableOperators = res.shareableOperators;
       nameInput.value = '';
       passInput.value = '';
-      renderClientsSection(state.clients[state.clients.length - 1]?.id);
+      const newestOwn = state.clients.filter((c) => !c.isShared).slice(-1)[0];
+      renderClientsSection(newestOwn ? newestOwn.id : null);
       showAlert(`✅ ${res.message}`, 'success');
     } catch (err) {
-      showAlert(`❌ ${err.message}`, 'error');
+      showAlert(`❌ ${err.message}`, 'error', 9000);
     }
   });
+
+  // Vincular cliente ya existente de otro comerciante mediante su clave de acceso
+  const linkSharedClientForm = document.getElementById('linkSharedClientForm');
+  if (linkSharedClientForm) {
+    linkSharedClientForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const passInput = document.getElementById('inputLinkClientPassword');
+      const password = passInput ? passInput.value.trim() : '';
+      if (!password) return;
+
+      try {
+        const res = await apiFetch('/api/clients/link', {
+          method: 'POST',
+          body: JSON.stringify({ password })
+        });
+        state.clients = res.clients || [];
+        if (res.shareableOperators) state.shareableOperators = res.shareableOperators;
+        passInput.value = '';
+        renderClientsSection();
+        showAlert(`🤝 ${res.message}`, 'success', 8000);
+      } catch (err) {
+        showAlert(`❌ ${err.message}`, 'error', 8000);
+      }
+    });
+  }
+
+  const btnCloseShareClientBox = document.getElementById('btnCloseShareClientBox');
+  if (btnCloseShareClientBox) {
+    btnCloseShareClientBox.addEventListener('click', () => {
+      state.sharingClientId = null;
+      const box = document.getElementById('shareClientBox');
+      if (box) box.classList.add('hidden');
+    });
+  }
 
   // Mostrar/ocultar panel de configuración de API
   const apiSection = document.getElementById('apiConfigSection');
@@ -615,6 +718,14 @@ function setupEventListeners() {
     switchBankTab('Banco de Venezuela');
   });
 
+  const cycleFeeSelectEl = document.getElementById('cycleFeePercentSelect');
+  if (cycleFeeSelectEl) {
+    cycleFeeSelectEl.addEventListener('change', () => {
+      state.defaultServiceFeePercent = normalizeFeePercent(cycleFeeSelectEl.value, 0.425);
+      renderKpis();
+    });
+  }
+
   // Iniciar Ciclo en la pestaña actual (Solo ADMIN)
   document.getElementById('btnStartCycle').addEventListener('click', async () => {
     if (!state.hasCredentials) {
@@ -641,11 +752,17 @@ function setupEventListeners() {
     const payMethod = state.selectedBank;
     const targetVesInput = document.getElementById('cycleTargetVesInput');
     const targetVes = targetVesInput ? parseFlexibleVesAmount(targetVesInput.value) : 0;
+    const feeSelectEl = document.getElementById('cycleFeePercentSelect');
+    const serviceFeePercent = normalizeFeePercent(
+      feeSelectEl ? feeSelectEl.value : state.defaultServiceFeePercent,
+      state.defaultServiceFeePercent
+    );
     const customStartMs = getTimeSelectMs('cycleStart');
     const payload = {
       clientId,
       payMethod,
       offsetMinutes: 0,
+      serviceFeePercent,
       targetVes: targetVes > 0 ? targetVes : null,
       ...(customStartMs > 0 ? { startTime: customStartMs } : {})
     };
@@ -660,6 +777,9 @@ function setupEventListeners() {
       });
       if (targetVesInput) targetVesInput.value = '';
       setTimeSelectValuesFromMs('cycleStart', 0, true);
+      if (res.serviceFeePercent !== undefined) {
+        state.defaultServiceFeePercent = normalizeFeePercent(res.serviceFeePercent, state.defaultServiceFeePercent);
+      }
       state.activeCycles = res.activeCycles || state.activeCycles;
       state.viewingHistoryCycle = null;
       renderAll();
@@ -672,7 +792,7 @@ function setupEventListeners() {
     }
   });
 
-  // Mostrar/ocultar panel de edición rápida del ciclo activo (Monto Bs. / Hora de Inicio)
+  // Mostrar/ocultar panel de edición rápida del ciclo activo (Monto Bs. / % Comisión / Hora de Inicio)
   const btnToggleEditCycle = document.getElementById('btnToggleEditCycle');
   const activeCycleEditBox = document.getElementById('activeCycleEditBox');
   const btnCancelCycleEdits = document.getElementById('btnCancelCycleEdits');
@@ -688,11 +808,15 @@ function setupEventListeners() {
       if (isHidden) {
         const targetInp = document.getElementById('editCycleTargetVesInput');
         const addInp = document.getElementById('addCycleExtraVesInput');
+        const editFeeSel = document.getElementById('editCycleFeePercentSelect');
         if (targetInp) {
           targetInp.value = activeCycle.targetVes ? fmtVes.format(Number(activeCycle.targetVes)) : '';
         }
         if (addInp) {
           addInp.value = '';
+        }
+        if (editFeeSel) {
+          editFeeSel.value = String(normalizeFeePercent(activeCycle.serviceFeePercent, state.defaultServiceFeePercent));
         }
         setTimeSelectValuesFromMs('editCycle', activeCycle.startTime, false);
         activeCycleEditBox.classList.remove('hidden');
@@ -717,6 +841,7 @@ function setupEventListeners() {
 
       const targetInp = document.getElementById('editCycleTargetVesInput');
       const addInp = document.getElementById('addCycleExtraVesInput');
+      const editFeeSel = document.getElementById('editCycleFeePercentSelect');
 
       const rawTargetStr = targetInp ? targetInp.value.trim() : '';
       const rawAddStr = addInp ? addInp.value.trim() : '';
@@ -726,6 +851,10 @@ function setupEventListeners() {
         : (rawAddStr !== '' ? Number(activeCycle.targetVes || 0) : 0);
       const extraVes = rawAddStr !== '' ? parseFlexibleVesAmount(rawAddStr) : 0;
       const finalTargetVes = baseTarget + extraVes;
+
+      const selectedFee = editFeeSel
+        ? normalizeFeePercent(editFeeSel.value, activeCycle.serviceFeePercent || state.defaultServiceFeePercent)
+        : normalizeFeePercent(activeCycle.serviceFeePercent, state.defaultServiceFeePercent);
 
       const selectedStartMs = getTimeSelectMs('editCycle', activeCycle.startTime);
       let newStartMs = null;
@@ -742,9 +871,13 @@ function setupEventListeners() {
           body: JSON.stringify({
             payMethod: bank,
             targetVes: finalTargetVes > 0 ? finalTargetVes : null,
+            serviceFeePercent: selectedFee,
             ...(newStartMs ? { startTime: newStartMs } : {})
           })
         });
+        state.defaultServiceFeePercent = selectedFee;
+        const startFeeSel = document.getElementById('cycleFeePercentSelect');
+        if (startFeeSel) startFeeSel.value = String(selectedFee);
         state.activeCycles = res.activeCycles || state.activeCycles;
         activeCycleEditBox.classList.add('hidden');
         renderAll();
@@ -876,6 +1009,107 @@ function setupEventListeners() {
   document.getElementById('btnExportCsv').addEventListener('click', () => {
     exportCurrentOrdersToCsv();
   });
+
+  // Panel de Fusión de 2 Facturas (ADMIN y COMERCIANTES)
+  const mergePanel = document.getElementById('mergeCyclesPanel');
+  const btnToggleMerge = document.getElementById('btnToggleMergePanel');
+  const btnCloseMerge = document.getElementById('btnCloseMergePanel');
+  const btnCancelMerge = document.getElementById('btnCancelMergeCycles');
+  const mergeSel1 = document.getElementById('mergeCycleSelect1');
+  const mergeSel2 = document.getElementById('mergeCycleSelect2');
+  const mergeFeeSel = document.getElementById('mergeFeePercentSelect');
+  const btnConfirmMerge = document.getElementById('btnConfirmMergeCycles');
+
+  if (btnToggleMerge && mergePanel) {
+    btnToggleMerge.addEventListener('click', () => {
+      if ((state.cycleHistory || []).length < 2) {
+        showAlert('⚠️ Necesitas al menos 2 facturas finalizadas en el historial para poder fusionarlas.', 'info');
+        return;
+      }
+      const willOpen = mergePanel.classList.contains('hidden');
+      mergePanel.classList.toggle('hidden');
+      if (willOpen) {
+        populateMergeSelectors();
+        updateMergePreview();
+      }
+    });
+  }
+
+  const closeMerge = () => {
+    if (mergePanel) mergePanel.classList.add('hidden');
+  };
+  if (btnCloseMerge) btnCloseMerge.addEventListener('click', closeMerge);
+  if (btnCancelMerge) btnCancelMerge.addEventListener('click', closeMerge);
+
+  if (mergeSel1) {
+    mergeSel1.addEventListener('change', () => {
+      const c1 = (state.cycleHistory || []).find((c) => c.id === mergeSel1.value);
+      if (c1 && mergeFeeSel) {
+        const fee1 = normalizeFeePercent(
+          c1.serviceFeePercent !== undefined ? c1.serviceFeePercent : (c1.summary && c1.summary.serviceFeePercent),
+          state.defaultServiceFeePercent
+        );
+        mergeFeeSel.value = String(fee1);
+      }
+      updateMergePreview();
+    });
+  }
+  if (mergeSel2) mergeSel2.addEventListener('change', updateMergePreview);
+  if (mergeFeeSel) mergeFeeSel.addEventListener('change', updateMergePreview);
+
+  if (btnConfirmMerge) {
+    btnConfirmMerge.addEventListener('click', async () => {
+      const cycleId1 = mergeSel1 ? mergeSel1.value : '';
+      const cycleId2 = mergeSel2 ? mergeSel2.value : '';
+      const serviceFeePercent = mergeFeeSel ? normalizeFeePercent(mergeFeeSel.value, 0.425) : 0.425;
+      const keepOriginals = Boolean(document.getElementById('mergeKeepOriginalsCheck')?.checked);
+
+      if (!cycleId1 || !cycleId2) {
+        showAlert('⚠️ Selecciona ambas facturas antes de fusionar.', 'info');
+        return;
+      }
+      if (cycleId1 === cycleId2) {
+        showAlert('⚠️ Debes elegir dos facturas distintas para fusionar.', 'info');
+        return;
+      }
+
+      const c1 = (state.cycleHistory || []).find((c) => c.id === cycleId1);
+      const c2 = (state.cycleHistory || []).find((c) => c.id === cycleId2);
+      const actionDesc = keepOriginals
+        ? 'Se creará una nueva factura fusionada y las 2 originales se conservarán.'
+        : 'Las 2 facturas seleccionadas se unirán en una sola factura fusionada.';
+
+      if (!confirm(`¿Confirmas fusionar:\n• ${c1?.name || cycleId1}\n• ${c2?.name || cycleId2}\n\nComisión aplicada: ${serviceFeePercent}%\n${actionDesc}`)) {
+        return;
+      }
+
+      btnConfirmMerge.disabled = true;
+      btnConfirmMerge.textContent = '⏳ Fusionando...';
+      try {
+        const res = await apiFetch('/api/cycle/merge', {
+          method: 'POST',
+          body: JSON.stringify({
+            cycleId1,
+            cycleId2,
+            serviceFeePercent,
+            keepOriginals
+          })
+        });
+        state.cycleHistory = res.cycleHistory || state.cycleHistory;
+        if (!hasAnyActiveCycle() && res.mergedCycle) {
+          state.viewingHistoryCycle = res.mergedCycle;
+        }
+        closeMerge();
+        renderAll();
+        showAlert(`🔀 ${res.message || 'Facturas fusionadas correctamente.'}`, 'success', 9000);
+      } catch (err) {
+        showAlert(`❌ Error fusionando facturas: ${err.message}`, 'error');
+      } finally {
+        btnConfirmMerge.disabled = false;
+        btnConfirmMerge.textContent = '🔀 Fusionar Facturas';
+      }
+    });
+  }
 }
 
 // Cambiar entre pestaña Banesco y pestaña Banco de Venezuela
@@ -898,12 +1132,19 @@ async function loadInitialState() {
     unlockAppScreen();
 
     state.hasCredentials = res.config.hasCredentials;
+    state.defaultServiceFeePercent = normalizeFeePercent(res.config && res.config.serviceFeePercent, 0.425);
     if (res.pingMs) state.pingMs = res.pingMs;
     if (res.fundingBalance !== undefined) state.fundingBalance = res.fundingBalance;
     state.merchants = res.merchants || [];
+    state.shareableOperators = res.shareableOperators || [];
     state.clients = res.clients || [];
     state.activeCycles = res.activeCycles || { 'Banesco': null, 'Banco de Venezuela': null };
+    state.clientActiveCyclesList = Array.isArray(res.clientActiveCyclesList) ? res.clientActiveCyclesList : [];
+    state.selectedClientCycleKey = state.clientActiveCyclesList.length > 0 ? state.clientActiveCyclesList[0].key : null;
     state.cycleHistory = res.cycleHistory || [];
+
+    const startFeeSel = document.getElementById('cycleFeePercentSelect');
+    if (startFeeSel) startFeeSel.value = String(state.defaultServiceFeePercent);
 
     if (state.userRole === 'ADMIN') {
       renderMerchantsSection();
@@ -915,17 +1156,17 @@ async function loadInitialState() {
       renderClientsSection();
     }
 
-    // Si Banesco no está activo pero Banco de Venezuela sí, abrir la pestaña activa
-    if (!state.activeCycles['Banesco'] && state.activeCycles['Banco de Venezuela']) {
+    // Seleccionar pestaña inicial
+    if (state.userRole === 'CLIENT') {
+      if (state.clientActiveCyclesList.length > 0) {
+        state.selectedBank = state.clientActiveCyclesList[0].bank || 'Banesco';
+        state.viewingHistoryCycle = null;
+      } else if (state.cycleHistory.length > 0) {
+        state.viewingHistoryCycle = state.cycleHistory[0];
+        state.selectedBank = state.cycleHistory[0].payMethod === 'Banco de Venezuela' ? 'Banco de Venezuela' : 'Banesco';
+      }
+    } else if (!state.activeCycles['Banesco'] && state.activeCycles['Banco de Venezuela']) {
       state.selectedBank = 'Banco de Venezuela';
-    } else if (
-      state.userRole === 'CLIENT' &&
-      !state.activeCycles['Banesco'] &&
-      !state.activeCycles['Banco de Venezuela'] &&
-      state.cycleHistory.length > 0
-    ) {
-      state.viewingHistoryCycle = state.cycleHistory[0];
-      state.selectedBank = state.cycleHistory[0].payMethod || 'Banesco';
     }
 
     updateApiBadge();
@@ -1028,7 +1269,7 @@ window.deleteMerchantUser = async function (merchantId) {
   }
 };
 
-// Renderizar tabla de Clientes y selector al iniciar ciclo (ADMIN y COMERCIANTES)
+// Renderizar tabla de Clientes y selector al iniciar ciclo (ADMIN y COMERCIANTES, propios + compartidos)
 function renderClientsSection(selectedClientId = null) {
   if (!isOperatorRole()) return;
 
@@ -1039,43 +1280,154 @@ function renderClientsSection(selectedClientId = null) {
 
   if (selectEl) {
     if (list.length === 0) {
-      selectEl.innerHTML = `<option value="">-- Primero crea un cliente con el botón "➕ Nuevo Cliente" --</option>`;
+      selectEl.innerHTML = `<option value="">-- Primero crea o vincula un cliente con el botón "➕ Nuevo Cliente" --</option>`;
     } else {
       selectEl.innerHTML = [
         `<option value="">-- Selecciona un cliente registrado --</option>`,
-        ...list.map((c) => `<option value="${escapeHtml(c.id)}" ${c.id === currentSelected ? 'selected' : ''}>👤 ${escapeHtml(c.name)}</option>`)
+        ...list.map((c) => {
+          const label = c.isShared
+            ? `🤝 ${escapeHtml(c.name)} (Compartido por ${escapeHtml(c.ownerName || 'Comerciante')})`
+            : `👤 ${escapeHtml(c.name)}`;
+          return `<option value="${escapeHtml(c.id)}" ${c.id === currentSelected ? 'selected' : ''}>${label}</option>`;
+        })
       ].join('');
     }
+  }
+
+  if (state.sharingClientId) {
+    renderShareClientBox(state.sharingClientId);
   }
 
   if (!tbody) return;
   if (list.length === 0) {
     tbody.innerHTML = `
       <tr>
-        <td colspan="4" class="empty-row">No hay clientes registrados todavía. Crea uno arriba (Ej: Charles y su clave).</td>
+        <td colspan="5" class="empty-row">No hay clientes registrados todavía. Crea uno arriba (Ej: Charles y su clave) o vincula uno compartido.</td>
       </tr>
     `;
     return;
   }
 
   tbody.innerHTML = list
-    .map((c) => `
-      <tr>
-        <td><strong>👤 ${escapeHtml(c.name)}</strong></td>
-        <td><code>${escapeHtml(c.password)}</code></td>
-        <td>${formatDateTime(c.createdAt)}</td>
-        <td class="text-center">
+    .map((c) => {
+      const isShared = Boolean(c.isShared);
+      const sharedWith = Array.isArray(c.sharedWith) ? c.sharedWith : [];
+
+      const passCell = !isShared
+        ? `<code>${escapeHtml(c.password)}</code>`
+        : (state.userRole === 'ADMIN' && c.password
+          ? `<code>${escapeHtml(c.password)}</code>`
+          : `<span class="badge badge-shared">🔑 Gestionada por dueño</span>`);
+
+      let statusCell = `<span class="badge badge-neutral">Propio</span>`;
+      if (isShared) {
+        statusCell = `<span class="badge badge-shared">🤝 Compartido por ${escapeHtml(c.ownerName || 'Comerciante')}</span>`;
+      } else if (sharedWith.length > 0) {
+        const names = sharedWith.map((s) => escapeHtml(s.operatorName)).join(', ');
+        statusCell = `<span class="badge badge-active">🔗 Compartido con: ${names}</span>`;
+      }
+
+      const actionsCell = isShared
+        ? `<button type="button" class="btn-chip" onclick="unlinkSharedClient('${escapeHtml(c.id)}')" title="Quitar de tu lista sin eliminar al cliente original">🔌 Desvincular</button>`
+        : `
+          <button type="button" class="btn-chip" onclick="openShareClientPanel('${escapeHtml(c.id)}')" title="Compartir este cliente con otros comerciantes">🔗 Compartir</button>
           <button type="button" class="btn-chip" onclick="changeClientPassword('${escapeHtml(c.id)}')" title="Cambiar clave de acceso">🔑 Cambiar Clave</button>
           <button type="button" class="btn-chip" onclick="deleteClientUser('${escapeHtml(c.id)}')" title="Eliminar cliente">🗑️ Eliminar</button>
-        </td>
-      </tr>
-    `)
+        `;
+
+      return `
+        <tr>
+          <td><strong>${isShared ? '🤝' : '👤'} ${escapeHtml(c.name)}</strong></td>
+          <td>${passCell}</td>
+          <td>${statusCell}</td>
+          <td>${formatDateTime(c.createdAt)}</td>
+          <td class="text-center" style="white-space: nowrap;">${actionsCell}</td>
+        </tr>
+      `;
+    })
     .join('');
 }
 
+function renderShareClientBox(clientId) {
+  const box = document.getElementById('shareClientBox');
+  const titleEl = document.getElementById('shareClientTitle');
+  const listEl = document.getElementById('shareOperatorsList');
+  if (!box || !titleEl || !listEl) return;
+
+  const client = (state.clients || []).find((c) => c.id === clientId && !c.isShared);
+  if (!client) {
+    state.sharingClientId = null;
+    box.classList.add('hidden');
+    return;
+  }
+
+  titleEl.textContent = `🔗 Compartir Cliente: ${client.name}`;
+  const operators = state.shareableOperators || [];
+  const sharedIds = new Set((client.sharedWith || []).map((s) => s.operatorId));
+
+  if (operators.length === 0) {
+    listEl.innerHTML = `<span class="text-muted">Aún no hay otros comerciantes registrados en el sistema para compartir este cliente. También puedes compartirle la clave del cliente a otro comerciante para que lo vincule.</span>`;
+  } else {
+    listEl.innerHTML = operators
+      .map((op) => {
+        const isShared = sharedIds.has(op.id);
+        return `
+          <button type="button"
+            class="share-operator-chip ${isShared ? 'is-shared' : ''}"
+            onclick="toggleShareClientWithOperator('${escapeHtml(client.id)}', '${escapeHtml(op.id)}', ${!isShared})"
+            title="${isShared ? 'Clic para dejar de compartir con este comerciante' : 'Clic para compartir cliente con este comerciante'}">
+            <span>${isShared ? '✅' : '➕'}</span>
+            <span>🛡️ ${escapeHtml(op.name)}</span>
+            <small>${isShared ? '(Compartido)' : '(Compartir)'}</small>
+          </button>
+        `;
+      })
+      .join('');
+  }
+
+  box.classList.remove('hidden');
+}
+
+window.openShareClientPanel = function (clientId) {
+  state.sharingClientId = clientId;
+  renderShareClientBox(clientId);
+};
+
+window.toggleShareClientWithOperator = async function (clientId, targetOperatorId, shouldShare) {
+  try {
+    const res = await apiFetch('/api/clients/share', {
+      method: 'POST',
+      body: JSON.stringify({ clientId, targetOperatorId, shared: shouldShare })
+    });
+    state.clients = res.clients || [];
+    if (res.shareableOperators) state.shareableOperators = res.shareableOperators;
+    renderClientsSection();
+    showAlert(`${shouldShare ? '🤝' : 'ℹ️'} ${res.message}`, 'success');
+  } catch (err) {
+    showAlert(`❌ Error actualizando compartición: ${err.message}`, 'error');
+  }
+};
+
+window.unlinkSharedClient = async function (clientId) {
+  const client = (state.clients || []).find((c) => c.id === clientId);
+  const name = client ? client.name : 'este cliente compartido';
+  if (!confirm(`¿Deseas desvincular a "${name}" de tu lista de clientes? (El cliente y todas las facturas emitidas permanecerán intactos).`)) return;
+  try {
+    const res = await apiFetch(`/api/clients/${encodeURIComponent(clientId)}`, {
+      method: 'DELETE'
+    });
+    state.clients = res.clients || [];
+    if (res.shareableOperators) state.shareableOperators = res.shareableOperators;
+    renderClientsSection();
+    showAlert(`🔌 ${res.message || 'Cliente desvinculado correctamente.'}`, 'info');
+  } catch (err) {
+    showAlert(`❌ Error desvinculando cliente: ${err.message}`, 'error');
+  }
+};
+
 window.changeClientPassword = async function (clientId) {
   const client = (state.clients || []).find((c) => c.id === clientId);
-  if (!client) return;
+  if (!client || client.isShared) return;
 
   const newPass = prompt(`Ingresa la nueva clave de acceso para "${client.name}":`, client.password);
   if (newPass === null) return;
@@ -1092,6 +1444,7 @@ window.changeClientPassword = async function (clientId) {
       body: JSON.stringify({ password: trimmed })
     });
     state.clients = res.clients || [];
+    if (res.shareableOperators) state.shareableOperators = res.shareableOperators;
     renderClientsSection();
     showAlert(`✅ ${res.message || 'Clave actualizada correctamente.'}`, 'success');
   } catch (err) {
@@ -1106,6 +1459,8 @@ window.deleteClientUser = async function (clientId) {
       method: 'DELETE'
     });
     state.clients = res.clients || [];
+    if (res.shareableOperators) state.shareableOperators = res.shareableOperators;
+    if (state.sharingClientId === clientId) state.sharingClientId = null;
     renderClientsSection();
     showAlert('🗑️ Cliente eliminado correctamente.', 'info');
   } catch (err) {
@@ -1146,7 +1501,7 @@ function startGlobalTimers() {
   if (state.autoRefreshInterval) clearInterval(state.autoRefreshInterval);
 
   state.timerInterval = setInterval(() => {
-    const currentCycle = state.activeCycles[state.selectedBank];
+    const currentCycle = getCurrentActiveCycle();
     if (currentCycle) {
       const elapsedEl = document.getElementById('activeCycleElapsed');
       if (elapsedEl) {
@@ -1157,7 +1512,7 @@ function startGlobalTimers() {
   }, 1000);
 
   state.autoRefreshInterval = setInterval(async () => {
-    const anyActive = Boolean(state.activeCycles['Banesco'] || state.activeCycles['Banco de Venezuela']);
+    const anyActive = hasAnyActiveCycle();
     const isClient = state.userRole === 'CLIENT';
     if ((anyActive || isClient) && !state.isSyncing) {
       await syncActiveCycles(true);
@@ -1178,7 +1533,7 @@ function startGlobalTimers() {
 
 // Sincronizar datos de todos los ciclos activos simultáneamente desde Binance
 async function syncActiveCycles(silent = false) {
-  const anyActive = Boolean(state.activeCycles['Banesco'] || state.activeCycles['Banco de Venezuela']);
+  const anyActive = hasAnyActiveCycle();
   const isClient = state.userRole === 'CLIENT';
   if (!anyActive && !isClient) {
     renderAll();
@@ -1189,6 +1544,7 @@ async function syncActiveCycles(silent = false) {
 
   try {
     const prevActive = { ...state.activeCycles };
+    const prevClientList = [...(state.clientActiveCyclesList || [])];
     const res = await apiFetch('/api/cycles/sync?includePaidPending=true');
     if (res.pingMs) {
       state.pingMs = res.pingMs;
@@ -1199,6 +1555,20 @@ async function syncActiveCycles(silent = false) {
     updateApiBadge();
     if (res.activeCycles) {
       state.activeCycles = res.activeCycles;
+    }
+    if (Array.isArray(res.clientActiveCyclesList)) {
+      state.clientActiveCyclesList = res.clientActiveCyclesList;
+      if (state.userRole === 'CLIENT') {
+        const stillExists = state.clientActiveCyclesList.some((e) => e.key === state.selectedClientCycleKey);
+        if (!stillExists) {
+          state.selectedClientCycleKey = state.clientActiveCyclesList.length > 0 ? state.clientActiveCyclesList[0].key : null;
+        }
+        const activeEntry = getActiveClientEntry();
+        if (activeEntry) {
+          state.selectedBank = activeEntry.bank || state.selectedBank;
+          state.viewingHistoryCycle = null;
+        }
+      }
     }
     if (res.cycleHistory) {
       state.cycleHistory = res.cycleHistory;
@@ -1213,30 +1583,47 @@ async function syncActiveCycles(silent = false) {
     let newlyCompleted = autoList[0] || null;
 
     if (!newlyCompleted) {
-      for (const bKey of ['Banesco', 'Banco de Venezuela']) {
-        if (prevActive[bKey] && !state.activeCycles[bKey]) {
-          const foundInHist = (state.cycleHistory || []).find((h) => h.id === prevActive[bKey].id);
-          if (foundInHist) {
-            newlyCompleted = foundInHist;
-            break;
+      if (isClient) {
+        const currentIds = new Set((state.clientActiveCyclesList || []).map((e) => e.cycle && e.cycle.id));
+        for (const prevEntry of prevClientList) {
+          const prevId = prevEntry.cycle && prevEntry.cycle.id;
+          if (prevId && !currentIds.has(prevId)) {
+            const foundInHist = (state.cycleHistory || []).find((h) => h.id === prevId);
+            if (foundInHist) {
+              newlyCompleted = foundInHist;
+              break;
+            }
+          }
+        }
+      } else {
+        for (const bKey of ['Banesco', 'Banco de Venezuela']) {
+          if (prevActive[bKey] && !state.activeCycles[bKey]) {
+            const foundInHist = (state.cycleHistory || []).find((h) => h.id === prevActive[bKey].id);
+            if (foundInHist) {
+              newlyCompleted = foundInHist;
+              break;
+            }
           }
         }
       }
     }
 
     if (newlyCompleted) {
-      state.selectedBank = newlyCompleted.payMethod || state.selectedBank;
-      state.viewingHistoryCycle = newlyCompleted;
       const totalVesDone = newlyCompleted.summary ? newlyCompleted.summary.totalVes : newlyCompleted.targetVes;
+      const opTag = isClient && newlyCompleted.operatorName ? ` (${newlyCompleted.operatorName} - ${newlyCompleted.payMethod || ''})` : '';
+      // Si el cliente aún tiene otro ciclo activo con otro comerciante, mantener ese ciclo activo visible y solo notificar
+      if (!(isClient && (state.clientActiveCyclesList || []).length > 0)) {
+        state.selectedBank = newlyCompleted.payMethod === 'Banco de Venezuela' ? 'Banco de Venezuela' : 'Banesco';
+        state.viewingHistoryCycle = newlyCompleted;
+      }
       showAlert(
-        `✅ CICLO DE COMPRA COMPLETADO — Se compraron los ${formatVes(totalVesDone)} de ${newlyCompleted.clientName || 'Cliente'}. El ciclo se finalizó y guardó automáticamente.`,
+        `✅ CICLO DE COMPRA COMPLETADO${opTag} — Se compraron los ${formatVes(totalVesDone)} de ${newlyCompleted.clientName || 'Cliente'}. El ciclo se finalizó y guardó automáticamente.`,
         'success',
         12000
       );
     } else if (
-      state.userRole === 'CLIENT' &&
-      !state.activeCycles['Banesco'] &&
-      !state.activeCycles['Banco de Venezuela'] &&
+      isClient &&
+      (state.clientActiveCyclesList || []).length === 0 &&
       !state.viewingHistoryCycle &&
       (state.cycleHistory || []).length > 0
     ) {
@@ -1262,8 +1649,92 @@ function renderAll() {
   renderHistoryTable();
 }
 
-// Renderizar las 2 pestañas superiores (Banesco y Banco de Venezuela)
+// Seleccionar una tarjeta de ciclo independiente (para Clientes con 1 o más ciclos simultáneos de distintos comerciantes)
+window.selectClientCycleTab = function (cycleKey) {
+  const entry = (state.clientActiveCyclesList || []).find((e) => e.key === cycleKey);
+  if (!entry) return;
+  state.selectedClientCycleKey = entry.key;
+  state.selectedBank = entry.bank || 'Banesco';
+  state.viewingHistoryCycle = null;
+  renderAll();
+};
+
+// Renderizar las pestañas superiores (2 bancos para Operadores; tarjetas independientes por Comerciante/Banco para Clientes)
 function renderBankTabsBar() {
+  const clientMultiWrap = document.getElementById('clientMultiCyclesWrap');
+  const clientMultiNotice = document.getElementById('clientMultiCyclesNotice');
+  const clientBar = document.getElementById('clientActiveCyclesBar');
+  const operatorBar = document.getElementById('operatorBankTabsBar');
+
+  if (state.userRole === 'CLIENT' && (state.clientActiveCyclesList || []).length > 0 && clientMultiWrap && clientBar) {
+    const list = state.clientActiveCyclesList;
+    const activeEntry = getActiveClientEntry();
+    const activeKey = activeEntry ? activeEntry.key : list[0].key;
+
+    clientMultiWrap.classList.remove('hidden');
+    if (operatorBar) operatorBar.classList.add('hidden');
+
+    if (clientMultiNotice) {
+      if (list.length >= 2) {
+        let totalVesAll = 0;
+        let totalClientUsdtAll = 0;
+        for (const item of list) {
+          const s = item.data && item.data.summary ? item.data.summary : {};
+          totalVesAll += Number(s.totalVes || 0);
+          totalClientUsdtAll += Number(s.totalClientUsdt || 0);
+        }
+        clientMultiNotice.classList.remove('hidden');
+        clientMultiNotice.innerHTML = `
+          <span>⚡ Tienes <strong>${list.length} ciclos activos en simultáneo</strong> — Cada comerciante y banco lleva su control independiente. Haz clic en cada tarjeta para auditarlo.</span>
+          <span>Acumulado conjunto: <strong>${formatVes(totalVesAll)}</strong> • <strong>${formatUsdt(totalClientUsdtAll)}</strong></span>
+        `;
+      } else {
+        clientMultiNotice.classList.add('hidden');
+      }
+    }
+
+    clientBar.innerHTML = list
+      .map((item) => {
+        const isSelected = item.key === activeKey;
+        const s = item.data && item.data.summary ? item.data.summary : {};
+        const count = Number(s.orderCount || 0);
+        const curVes = Number(s.totalVes || 0);
+        const targetVes = Number((item.cycle && item.cycle.targetVes) || 0);
+        const feePct = normalizeFeePercent(
+          (item.cycle && item.cycle.serviceFeePercent) !== undefined ? item.cycle.serviceFeePercent : s.serviceFeePercent,
+          0.425
+        );
+        const pctTxt = targetVes > 0 ? ` • ${Math.min(100, (curVes / targetVes) * 100).toFixed(1)}%` : '';
+        const bankIcon = item.bank === 'Banco de Venezuela' ? '🏛️' : '🏦';
+        const bankTitle = item.bank === 'Banco de Venezuela' ? 'Compra BDV' : 'Compra Banesco';
+        const rightText = item.syncError
+          ? '⚠️ Reconectando'
+          : formatUsdt(s.totalUsdtNet || 0);
+
+        return `
+          <button type="button" class="client-cycle-tab ${isSelected ? 'active' : ''}" onclick="selectClientCycleTab('${escapeHtml(item.key)}')">
+            <div class="bank-tab-left">
+              <span class="bank-tab-dot running"></span>
+              <div>
+                <div class="client-cycle-tab-operator">🛡️ ${escapeHtml(item.operatorName || 'Comerciante')} • ${feePct}%</div>
+                <div class="bank-tab-title">${bankIcon} ${bankTitle}</div>
+                <div class="client-cycle-tab-meta">
+                  ● En Curso (${formatElapsed(item.cycle.startTime)}) • ${count} órd.${pctTxt}
+                  ${targetVes > 0 ? `<br/>Meta: <strong>${formatVes(targetVes)}</strong>` : ''}
+                </div>
+              </div>
+            </div>
+            <div class="bank-tab-right">${rightText}</div>
+          </button>
+        `;
+      })
+      .join('');
+    return;
+  }
+
+  if (clientMultiWrap) clientMultiWrap.classList.add('hidden');
+  if (operatorBar) operatorBar.classList.remove('hidden');
+
   const tabBanesco = document.getElementById('tabBtnBanesco');
   const tabBDV = document.getElementById('tabBtnBDV');
 
@@ -1309,16 +1780,21 @@ function renderBankTabsBar() {
 
 // Renderizar tarjeta de control del ciclo de la pestaña activa
 function renderCycleControlCard() {
-  const bank = state.selectedBank;
-  const activeCycle = state.activeCycles[bank];
+  const activeEntry = getActiveClientEntry();
+  const bank = (state.userRole === 'CLIENT' && activeEntry) ? activeEntry.bank : state.selectedBank;
+  const activeCycle = getCurrentActiveCycle();
   const isAdmin = isOperatorRole();
+
+  const clientOpSuffix = (!isAdmin && activeCycle && activeCycle.operatorName)
+    ? ` (${activeCycle.operatorName})`
+    : '';
 
   document.getElementById('cycleCardTitle').textContent = isAdmin
     ? `⏱️ Control de Ciclo — ${bank}`
-    : `⏱️ MIS COMPRAS EN CURSO — ${bank}`;
+    : `⏱️ MIS COMPRAS EN CURSO — ${bank}${clientOpSuffix}`;
   document.getElementById('cycleCardDesc').innerHTML = isAdmin
     ? `Contabiliza todas tus compras de USDT pagadas por <strong>${bank}</strong> de forma independiente. Puedes tener Banesco y Banco de Venezuela activos al mismo tiempo.`
-    : `Aquí puedes ver en tiempo real las compras de USDT procesadas a tu nombre por <strong>${bank}</strong>.`;
+    : `Aquí puedes ver en tiempo real las compras de USDT procesadas a tu nombre por <strong>${bank}</strong>${activeCycle && activeCycle.operatorName ? ` con <strong>${escapeHtml(activeCycle.operatorName)}</strong>` : ''}.`;
   document.getElementById('btnStartCycle').textContent = `▶ INICIAR CICLO (${bank.toUpperCase()})`;
 
   const inactiveView = document.getElementById('cycleInactiveView');
@@ -1340,7 +1816,16 @@ function renderCycleControlCard() {
 
     document.getElementById('activeCycleName').textContent = isAdmin
       ? activeCycle.name
-      : `Compra en Curso (${formatDateTime(activeCycle.startTime)})`;
+      : `Compra en Curso — ${activeCycle.operatorName || 'Comerciante'} (${formatDateTime(activeCycle.startTime)})`;
+
+    const opWrapEl = document.getElementById('activeCycleOperatorWrap');
+    const opNameEl = document.getElementById('activeCycleOperatorName');
+    if (opWrapEl && opNameEl) {
+      const showOp = !isAdmin && Boolean(activeCycle.operatorName);
+      opWrapEl.classList.toggle('hidden', !showOp);
+      if (showOp) opNameEl.textContent = activeCycle.operatorName;
+    }
+
     const clientWrapEl = document.getElementById('activeCycleClientWrap');
     if (clientWrapEl) {
       clientWrapEl.classList.toggle('hidden', !isAdmin);
@@ -1350,13 +1835,24 @@ function renderCycleControlCard() {
       clientNameEl.textContent = activeCycle.clientName || 'General';
     }
 
+    const feeTextEl = document.getElementById('activeCycleFeeText');
+    const bankData = getCurrentActiveData();
+    const activeFee = normalizeFeePercent(
+      activeCycle.serviceFeePercent !== undefined
+        ? activeCycle.serviceFeePercent
+        : (bankData.summary && bankData.summary.serviceFeePercent),
+      state.defaultServiceFeePercent
+    );
+    if (feeTextEl) {
+      feeTextEl.textContent = `${activeFee}%`;
+    }
+
     const targetWrapEl = document.getElementById('activeCycleTargetWrap');
     const targetTextEl = document.getElementById('activeCycleTargetText');
     const targetProgEl = document.getElementById('activeCycleTargetProgress');
     if (targetWrapEl && targetTextEl && targetProgEl) {
       const targetVes = Number(activeCycle.targetVes || 0);
       if (targetVes > 0) {
-        const bankData = state.cyclesData[bank] || {};
         const currentVes = Number((bankData.summary && bankData.summary.totalVes) || 0);
         const pct = Math.min(100, (currentVes / targetVes) * 100);
         const remVes = Math.max(0, targetVes - currentVes);
@@ -1382,24 +1878,39 @@ function renderCycleControlCard() {
       completedBanner.classList.remove('hidden');
       const completedAdminActs = document.getElementById('completedCycleAdminActions');
       if (completedAdminActs) {
-        completedAdminActs.classList.toggle('hidden', !isAdmin);
+        completedAdminActs.classList.toggle('hidden', !isAdmin || Boolean(histCycle.isMerged));
       }
       const hs = histCycle.summary || {};
+      const histFee = normalizeFeePercent(
+        histCycle.serviceFeePercent !== undefined ? histCycle.serviceFeePercent : hs.serviceFeePercent,
+        0.425
+      );
       const totalNet = Number(hs.totalUsdtNet || 0);
-      const myComm = hs.totalMyCommissionUsdt !== undefined ? Number(hs.totalMyCommissionUsdt) : totalNet * 0.00425;
+      const myComm = hs.totalMyCommissionUsdt !== undefined ? Number(hs.totalMyCommissionUsdt) : totalNet * (histFee / 100);
       const clientUsdt = hs.totalClientUsdt !== undefined ? Number(hs.totalClientUsdt) : Math.max(0, totalNet - myComm);
+
+      const completedOpWrap = document.getElementById('completedCycleOperatorWrap');
+      const completedOpName = document.getElementById('completedCycleOperatorName');
+      if (completedOpWrap && completedOpName) {
+        const showCompOp = !isAdmin && Boolean(histCycle.operatorName);
+        completedOpWrap.classList.toggle('hidden', !showCompOp);
+        if (showCompOp) completedOpName.textContent = histCycle.operatorName;
+      }
 
       const completedClientWrap = document.getElementById('completedCycleClientWrap');
       if (completedClientWrap) {
         completedClientWrap.classList.toggle('hidden', !isAdmin);
       }
+      const completedFeeEl = document.getElementById('completedCycleFeeText');
+      if (completedFeeEl) completedFeeEl.textContent = `${histFee}%`;
+
       document.getElementById('completedCycleClientName').textContent = histCycle.clientName || 'General';
       document.getElementById('completedCycleVes').textContent = formatVes(hs.totalVes || 0);
       document.getElementById('completedCycleClientUsdt').textContent = formatUsdt(clientUsdt);
       document.getElementById('completedCycleEndText').textContent = formatDateTime(histCycle.endTime);
 
       stateBadge.className = 'badge badge-active';
-      stateBadge.textContent = '✅ CICLO DE COMPRA COMPLETADO';
+      stateBadge.textContent = histCycle.isMerged ? '🔀 FACTURA FUSIONADA' : '✅ CICLO DE COMPRA COMPLETADO';
     } else {
       if (completedBanner) completedBanner.classList.add('hidden');
       stateBadge.className = 'badge badge-neutral';
@@ -1420,14 +1931,26 @@ function renderCycleControlCard() {
 
 // Obtener datos que deben mostrarse actualmente en los KPIs y Tabla
 function getDisplayedData() {
-  const bank = state.selectedBank;
-  const activeCycle = state.activeCycles[bank];
+  const activeEntry = getActiveClientEntry();
+  const bank = (state.userRole === 'CLIENT' && activeEntry) ? activeEntry.bank : state.selectedBank;
+  const activeCycle = getCurrentActiveCycle();
 
   if (activeCycle) {
-    const bankData = state.cyclesData[bank] || {};
+    const bankData = getCurrentActiveData();
+    const labelOp = (state.userRole === 'CLIENT' && activeCycle.operatorName)
+      ? `${bank} • ${activeCycle.operatorName}`
+      : bank;
+    const feePercent = normalizeFeePercent(
+      activeCycle.serviceFeePercent !== undefined
+        ? activeCycle.serviceFeePercent
+        : (bankData.summary && bankData.summary.serviceFeePercent),
+      state.defaultServiceFeePercent
+    );
     return {
-      bankLabel: bank,
+      bankName: bank,
+      bankLabel: labelOp,
       isHistory: false,
+      serviceFeePercent: feePercent,
       summary: bankData.summary || {},
       orders: bankData.orders || [],
       detectedMethods: bankData.detectedMethods || {}
@@ -1436,18 +1959,32 @@ function getDisplayedData() {
 
   if (state.viewingHistoryCycle) {
     const h = state.viewingHistoryCycle;
+    const feePercent = normalizeFeePercent(
+      h.serviceFeePercent !== undefined ? h.serviceFeePercent : (h.summary && h.summary.serviceFeePercent),
+      0.425
+    );
     return {
+      bankName: h.payMethod || bank,
       bankLabel: `${h.payMethod || bank} — Historial: ${h.name}`,
       isHistory: true,
+      serviceFeePercent: feePercent,
       summary: h.summary || {},
       orders: h.orders || [],
       detectedMethods: {}
     };
   }
 
+  const startFeeSel = document.getElementById('cycleFeePercentSelect');
+  const selectedIdleFee = normalizeFeePercent(
+    startFeeSel ? startFeeSel.value : state.defaultServiceFeePercent,
+    state.defaultServiceFeePercent
+  );
+
   return {
+    bankName: bank,
     bankLabel: bank,
     isHistory: false,
+    serviceFeePercent: selectedIdleFee,
     summary: {},
     orders: [],
     detectedMethods: {}
@@ -1456,10 +1993,14 @@ function getDisplayedData() {
 
 // Renderizar las 5 tarjetas de KPIs
 function renderKpis() {
-  const { bankLabel, summary } = getDisplayedData();
+  const { bankName, bankLabel, serviceFeePercent, summary } = getDisplayedData();
   const s = summary || {};
-  const upperBank = state.selectedBank.toUpperCase();
-  const isOperator = isOperatorRole();
+  const upperBank = String(bankName || state.selectedBank).toUpperCase();
+  const feePercent = normalizeFeePercent(
+    s.serviceFeePercent !== undefined ? s.serviceFeePercent : serviceFeePercent,
+    0.425
+  );
+  const feeRate = feePercent / 100;
 
   const totalVes = Number(s.totalVes || 0);
   const totalUsdtGross = Number(s.totalUsdtGross || 0);
@@ -1467,16 +2008,12 @@ function renderKpis() {
   const totalCommissionUsdt = Number(s.totalCommissionUsdt || 0);
   const totalCommissionVes = Number(s.totalCommissionVes || 0);
 
-  // El cliente cubre la comisión de Binance y el 0.425% de comisión de servicio:
-  // - Los USDT Netos comprados (totalUsdtNet) ya tienen descontada la comisión de Binance.
-  // - La comisión del servicio (totalMyCommissionUsdt) es el 0.425% íntegro sobre totalUsdtNet.
-  // - Lo que se envía al cliente (totalClientUsdt) es totalUsdtNet menos ese 0.425% de comisión de servicio.
   const avgRateGross = Number(s.avgRateGross || (totalUsdtGross > 0 ? totalVes / totalUsdtGross : 0));
   const avgRateNet = Number(s.avgRateNet || (totalUsdtNet > 0 ? totalVes / totalUsdtNet : 0));
 
   const totalMyCommissionUsdt = s.totalMyCommissionUsdt !== undefined
     ? Number(s.totalMyCommissionUsdt)
-    : totalUsdtNet * 0.00425;
+    : totalUsdtNet * feeRate;
   const totalMyCommissionVes = s.totalMyCommissionVes !== undefined
     ? Number(s.totalMyCommissionVes)
     : totalMyCommissionUsdt * avgRateGross;
@@ -1491,10 +2028,16 @@ function renderKpis() {
   document.getElementById('kpiVesTitle').textContent = `TOTAL VES PAGADOS (${upperBank})`;
   document.getElementById('kpiUsdtTitle').textContent = `NETO COMPRADO (${upperBank})`;
 
+  const clientFeeLabelEl = document.getElementById('kpiClientFeeLabel');
+  if (clientFeeLabelEl) clientFeeLabelEl.textContent = `${feePercent}%`;
+
+  const myCommLabelEl = document.getElementById('kpiMyCommLabel');
+  if (myCommLabelEl) myCommLabelEl.textContent = `COMISIÓN X SERVICIO (${feePercent}%)`;
+
   document.getElementById('kpiTotalVes').textContent = formatVes(totalVes);
 
   const breakdownEl = document.getElementById('kpiOrdersBreakdown');
-  const activeCycle = state.activeCycles[state.selectedBank];
+  const activeCycle = getCurrentActiveCycle();
   const cycleTargetVes = Number(s.targetVes || (activeCycle && activeCycle.targetVes) || 0);
   const targetSuffix = cycleTargetVes > 0
     ? ` • Cantidad total: <strong>${formatVes(cycleTargetVes)}</strong>`
@@ -1522,15 +2065,18 @@ function renderKpis() {
 
 // Renderizar tabla de órdenes de la pestaña actual
 function renderOrdersTable() {
-  const { bankLabel, orders: rawOrders } = getDisplayedData();
-  const bank = state.selectedBank;
-  const activeCycle = state.activeCycles[bank];
+  const { bankName, bankLabel, orders: rawOrders } = getDisplayedData();
+  const bank = bankName || state.selectedBank;
+  const activeCycle = getCurrentActiveCycle();
 
   document.getElementById('ordersTableTitle').textContent = `📋 Detalle de Compras USDT — ${bankLabel}`;
   const infoEl = document.getElementById('detectedMethodsInfo');
 
   if (activeCycle) {
-    infoEl.textContent = `Contabilizando compras de ${bank} desde ${formatDateTime(activeCycle.startTime)}.`;
+    const opInfo = (state.userRole === 'CLIENT' && activeCycle.operatorName)
+      ? ` (${activeCycle.operatorName})`
+      : '';
+    infoEl.textContent = `Contabilizando compras de ${bank}${opInfo} desde ${formatDateTime(activeCycle.startTime)}.`;
   } else if (state.viewingHistoryCycle) {
     const h = state.viewingHistoryCycle;
     infoEl.textContent = `Viendo ciclo guardado "${h.name}" (${formatDateTime(h.startTime)} — ${formatDateTime(h.endTime)}).`;
@@ -1597,6 +2143,12 @@ function renderHistoryTable() {
   const list = state.cycleHistory || [];
   const isAdmin = isOperatorRole();
 
+  const mergePanel = document.getElementById('mergeCyclesPanel');
+  if (isAdmin && mergePanel && !mergePanel.classList.contains('hidden')) {
+    populateMergeSelectors();
+    updateMergePreview();
+  }
+
   if (list.length === 0) {
     tbody.innerHTML = `
       <tr>
@@ -1606,36 +2158,54 @@ function renderHistoryTable() {
     return;
   }
 
-  const anyActiveCycle = Boolean(state.activeCycles['Banesco'] || state.activeCycles['Banco de Venezuela']);
+  const anyActiveCycle = hasAnyActiveCycle();
 
   tbody.innerHTML = list
     .map((c) => {
       const s = c.summary || {};
+      const feePercent = normalizeFeePercent(
+        c.serviceFeePercent !== undefined ? c.serviceFeePercent : s.serviceFeePercent,
+        0.425
+      );
+      const feeRate = feePercent / 100;
       const netUsdt = Number(s.totalUsdtNet || 0);
       const avgRate = Number(s.avgRateGross || 0);
       const myCommUsdt = s.totalMyCommissionUsdt !== undefined
         ? Number(s.totalMyCommissionUsdt)
-        : netUsdt * 0.00425;
+        : netUsdt * feeRate;
       const myCommVes = s.totalMyCommissionVes !== undefined
         ? Number(s.totalMyCommissionVes)
         : myCommUsdt * avgRate;
 
       const verBtn = anyActiveCycle
         ? `<button class="btn-chip btn-chip-disabled" disabled title="Hay un ciclo en curso. Finalízalo antes de ver ciclos anteriores en pantalla">🔒 En ciclo</button>`
-        : `<button class="btn-chip" onclick="viewSavedCycle('${c.id}')">👁️ Ver</button>`;
+        : `<button class="btn-chip" onclick="viewSavedCycle('${escapeHtml(c.id)}')">👁️ Ver</button>`;
 
       const editVesBtn = isAdmin
-        ? `<button type="button" class="btn-edit-ves-inline" onclick="editSavedCycleVes('${c.id}')" title="Editar VES Pagados si lo escribiste mal y recalcular todo el ciclo">✏️</button>`
+        ? `<button type="button" class="btn-edit-ves-inline" onclick="editSavedCycleVes('${escapeHtml(c.id)}')" title="Editar VES Pagados si lo escribiste mal y recalcular todo el ciclo">✏️</button>`
         : '';
 
+      const feeControlHtml = isAdmin
+        ? `<br/><select class="fee-select-inline" onchange="changeSavedCycleFee('${escapeHtml(c.id)}', this.value)" title="Modificar % de comisión de servicio de esta factura finalizada">
+            <option value="0.425" ${Math.abs(feePercent - 0.425) < 1e-6 ? 'selected' : ''}>0.425%</option>
+            <option value="0.325" ${Math.abs(feePercent - 0.325) < 1e-6 ? 'selected' : ''}>0.325%</option>
+            <option value="0.2" ${Math.abs(feePercent - 0.2) < 1e-6 ? 'selected' : ''}>0.2%</option>
+          </select>`
+        : `<br/><span class="fee-pill-readonly">${feePercent}%</span>`;
+
       const delBtn = isAdmin
-        ? `<button class="btn-chip" onclick="deleteSavedCycle('${c.id}')" title="Eliminar ciclo">🗑️</button>`
+        ? `<button class="btn-chip" onclick="deleteSavedCycle('${escapeHtml(c.id)}')" title="Eliminar ciclo">🗑️</button>`
+        : '';
+
+      const mergedTag = c.isMerged ? `<span class="badge badge-merged">🔀 Fusión</span>` : '';
+      const operatorSubTag = (!isAdmin && c.operatorName)
+        ? `<br/><span class="badge-operator-mini">🛡️ ${escapeHtml(c.operatorName)}</span>`
         : '';
 
       return `
         <tr>
-          <td><strong>${escapeHtml(c.name)}</strong></td>
-          <td><span class="badge badge-neutral">👤 ${escapeHtml(c.clientName || 'General')}</span></td>
+          <td><strong>${escapeHtml(c.name)}</strong>${mergedTag}</td>
+          <td><span class="badge badge-neutral">👤 ${escapeHtml(c.clientName || 'General')}</span>${operatorSubTag}</td>
           <td>${formatDateTime(c.startTime)}</td>
           <td>${formatDateTime(c.endTime)}</td>
           <td><span class="badge badge-banesco">${escapeHtml(c.payMethod || 'Banesco')}</span></td>
@@ -1649,12 +2219,13 @@ function renderHistoryTable() {
           <td class="text-right text-profit">
             <strong>+${fmtCommUsdt.format(myCommUsdt)} USDT</strong>
             <br/><small class="text-muted">(${formatVes(myCommVes)})</small>
+            ${feeControlHtml}
           </td>
           <td class="text-right">${formatVes(s.avgRateGross)}</td>
           <td class="text-center" style="white-space: nowrap;">
             ${verBtn}
-            <button class="btn-chip" onclick="exportSavedCycleInvoice('${c.id}')" title="Descargar Factura Estilo Fiscal de este ciclo">🧾 Factura</button>
-            <button class="btn-chip" onclick="exportSavedCycleExcel('${c.id}')" title="Descargar Excel de este ciclo">📊 Excel</button>
+            <button class="btn-chip" onclick="exportSavedCycleInvoice('${escapeHtml(c.id)}')" title="Descargar Factura Estilo Fiscal de este ciclo">🧾 Factura</button>
+            <button class="btn-chip" onclick="exportSavedCycleExcel('${escapeHtml(c.id)}')" title="Descargar Excel de este ciclo">📊 Excel</button>
             ${delBtn}
           </td>
         </tr>
@@ -1662,6 +2233,128 @@ function renderHistoryTable() {
     })
     .join('');
 }
+
+// Rellenar selectores del panel de fusión de 2 facturas
+function populateMergeSelectors() {
+  const sel1 = document.getElementById('mergeCycleSelect1');
+  const sel2 = document.getElementById('mergeCycleSelect2');
+  const feeSel = document.getElementById('mergeFeePercentSelect');
+  if (!sel1 || !sel2) return;
+
+  const list = state.cycleHistory || [];
+  const prev1 = sel1.value;
+  const prev2 = sel2.value;
+
+  const buildOption = (c) => {
+    const s = c.summary || {};
+    const feePct = normalizeFeePercent(
+      c.serviceFeePercent !== undefined ? c.serviceFeePercent : s.serviceFeePercent,
+      0.425
+    );
+    return `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} • ${escapeHtml(c.payMethod || 'Banesco')} • ${formatVes(s.totalVes || 0)} • ${fmtUsdt.format(s.totalUsdtNet || 0)} USDT (${feePct}%)</option>`;
+  };
+
+  const optionsHtml = list.map(buildOption).join('');
+  sel1.innerHTML = `<option value="">-- Selecciona la primera factura --</option>${optionsHtml}`;
+  sel2.innerHTML = `<option value="">-- Selecciona la segunda factura --</option>${optionsHtml}`;
+
+  if (prev1 && list.some((c) => c.id === prev1)) {
+    sel1.value = prev1;
+  } else if (list.length >= 1) {
+    sel1.value = list[0].id;
+  }
+
+  if (prev2 && list.some((c) => c.id === prev2) && prev2 !== sel1.value) {
+    sel2.value = prev2;
+  } else if (list.length >= 2) {
+    sel2.value = list[1].id;
+  }
+
+  const c1 = list.find((c) => c.id === sel1.value);
+  if (c1 && feeSel) {
+    const fee1 = normalizeFeePercent(
+      c1.serviceFeePercent !== undefined ? c1.serviceFeePercent : (c1.summary && c1.summary.serviceFeePercent),
+      state.defaultServiceFeePercent
+    );
+    feeSel.value = String(fee1);
+  }
+}
+
+// Actualizar vista previa en vivo al fusionar 2 facturas
+function updateMergePreview() {
+  const sel1 = document.getElementById('mergeCycleSelect1');
+  const sel2 = document.getElementById('mergeCycleSelect2');
+  const feeSel = document.getElementById('mergeFeePercentSelect');
+  const previewBox = document.getElementById('mergePreviewBox');
+  if (!sel1 || !sel2 || !previewBox) return;
+
+  const id1 = sel1.value;
+  const id2 = sel2.value;
+  if (!id1 || !id2 || id1 === id2) {
+    previewBox.classList.add('hidden');
+    return;
+  }
+
+  const c1 = (state.cycleHistory || []).find((c) => c.id === id1);
+  const c2 = (state.cycleHistory || []).find((c) => c.id === id2);
+  if (!c1 || !c2) {
+    previewBox.classList.add('hidden');
+    return;
+  }
+
+  const s1 = c1.summary || {};
+  const s2 = c2.summary || {};
+  const feePct = normalizeFeePercent(feeSel ? feeSel.value : 0.425, 0.425);
+  const feeRate = feePct / 100;
+
+  const totalVes = Number(s1.totalVes || 0) + Number(s2.totalVes || 0);
+  const totalGross = Number(s1.totalUsdtGross || 0) + Number(s2.totalUsdtGross || 0);
+  const totalComm = Number(s1.totalCommissionUsdt || 0) + Number(s2.totalCommissionUsdt || 0);
+  const totalNet = totalGross > 0 ? Math.max(0, totalGross - totalComm) : (Number(s1.totalUsdtNet || 0) + Number(s2.totalUsdtNet || 0));
+  const avgRate = totalGross > 0 ? totalVes / totalGross : 0;
+  const serviceComm = totalNet * feeRate;
+  const clientUsdt = Math.max(0, totalNet - serviceComm);
+  const totalOrders = Number(s1.orderCount || (c1.orders && c1.orders.length) || 0) + Number(s2.orderCount || (c2.orders && c2.orders.length) || 0);
+
+  const differentClient = (c1.clientName || 'General').toLowerCase() !== (c2.clientName || 'General').toLowerCase();
+  const warnHtml = differentClient
+    ? `<div style="margin-bottom:8px; color:#b45309; font-weight:700;">⚠️ Aviso: Estas dos facturas pertenecen a clientes distintos (${escapeHtml(c1.clientName || 'General')} y ${escapeHtml(c2.clientName || 'General')}). Aun así puedes fusionarlas si lo deseas.</div>`
+    : '';
+
+  previewBox.innerHTML = `
+    ${warnHtml}
+    <strong>Vista Previa de la Factura Fusionada (Comisión ${feePct}%):</strong>
+    <div class="merge-preview-grid">
+      <div class="merge-preview-item"><span>Total VES Pagados</span><strong class="text-gold">${formatVes(totalVes)}</strong></div>
+      <div class="merge-preview-item"><span>USDT Netos</span><strong class="text-success">${formatUsdt(totalNet)}</strong></div>
+      <div class="merge-preview-item"><span>Comisión (${feePct}%)</span><strong class="text-profit">${fmtCommUsdt.format(serviceComm)} USDT</strong></div>
+      <div class="merge-preview-item"><span>Enviar al Cliente</span><strong style="color:#0369a1;">${formatUsdt(clientUsdt)}</strong></div>
+      <div class="merge-preview-item"><span>Tasa Promedio</span><strong>${formatVes(avgRate)}</strong></div>
+      <div class="merge-preview-item"><span>Órdenes Estimadas</span><strong>${totalOrders} órd.</strong></div>
+    </div>
+  `;
+  previewBox.classList.remove('hidden');
+}
+
+// Modificar % de comisión de servicio (0.425%, 0.325% o 0.2%) de una factura ya finalizada
+window.changeSavedCycleFee = async function (cycleId, newFeeStr) {
+  const feePercent = normalizeFeePercent(newFeeStr, 0.425);
+  try {
+    const res = await apiFetch('/api/cycle/history-update', {
+      method: 'POST',
+      body: JSON.stringify({ cycleId, serviceFeePercent: feePercent })
+    });
+    state.cycleHistory = res.cycleHistory || state.cycleHistory;
+    if (state.viewingHistoryCycle && state.viewingHistoryCycle.id === cycleId && res.updatedCycle) {
+      state.viewingHistoryCycle = res.updatedCycle;
+    }
+    renderAll();
+    showAlert(`✅ ${res.message || `Comisión actualizada a ${feePercent}%.`}`, 'success');
+  } catch (err) {
+    renderHistoryTable();
+    showAlert(`❌ Error actualizando % de comisión: ${err.message}`, 'error');
+  }
+};
 
 // Editar VES Pagados de un ciclo guardado en el historial y recalcular todo el ciclo
 window.editSavedCycleVes = async function (cycleId) {
@@ -1699,7 +2392,7 @@ window.editSavedCycleVes = async function (cycleId) {
 
 // Ver el detalle de un ciclo guardado en el historial (solo permitido cuando no hay ciclos corriendo)
 window.viewSavedCycle = function (cycleId) {
-  if (state.activeCycles['Banesco'] || state.activeCycles['Banco de Venezuela']) {
+  if (hasAnyActiveCycle()) {
     showAlert('⚠️ No puedes abrir un ciclo antiguo mientras hay un ciclo en curso para no borrar de pantalla los datos actuales.', 'info');
     return;
   }
@@ -1740,6 +2433,10 @@ window.deleteSavedCycle = async function (cycleId) {
 window.exportSavedCycleInvoice = function (cycleId) {
   const found = (state.cycleHistory || []).find((c) => c.id === cycleId);
   if (!found) return;
+  const feePct = normalizeFeePercent(
+    found.serviceFeePercent !== undefined ? found.serviceFeePercent : (found.summary && found.summary.serviceFeePercent),
+    0.425
+  );
   generateFiscalInvoice({
     cycleId: found.id,
     cycleName: found.name,
@@ -1747,14 +2444,20 @@ window.exportSavedCycleInvoice = function (cycleId) {
     bankLabel: found.payMethod || 'Banesco',
     startTime: found.startTime,
     endTime: found.endTime,
+    serviceFeePercent: feePct,
     summary: found.summary || {},
     ordersCount: (found.orders && found.orders.length) || (found.summary && found.summary.orderCount) || 0
   });
 };
 
-function generateFiscalInvoice({ cycleId, cycleName, clientName, bankLabel, startTime, endTime, summary: s, ordersCount }) {
+function generateFiscalInvoice({ cycleId, cycleName, clientName, bankLabel, startTime, endTime, serviceFeePercent, summary: s, ordersCount }) {
   const isOperator = isOperatorRole();
   const upperBank = String(bankLabel || 'BANESCO').toUpperCase();
+  const feePercent = normalizeFeePercent(
+    serviceFeePercent !== undefined ? serviceFeePercent : s.serviceFeePercent,
+    0.425
+  );
+  const feeRate = feePercent / 100;
 
   const totalVes = Number(s.totalVes || 0);
   const totalUsdtGross = Number(s.totalUsdtGross || 0);
@@ -1767,7 +2470,7 @@ function generateFiscalInvoice({ cycleId, cycleName, clientName, bankLabel, star
 
   const totalMyCommissionUsdt = s.totalMyCommissionUsdt !== undefined
     ? Number(s.totalMyCommissionUsdt)
-    : totalUsdtNet * 0.00425;
+    : totalUsdtNet * feeRate;
   const totalMyCommissionVes = s.totalMyCommissionVes !== undefined
     ? Number(s.totalMyCommissionVes)
     : totalMyCommissionUsdt * avgRateGross;
@@ -2107,10 +2810,10 @@ function generateFiscalInvoice({ cycleId, cycleName, clientName, bankLabel, star
 
   drawDashedLine(card2X + 20, curY + 84, card2X + halfW - 20);
 
-  // Sub-fila inferior: Comisión x Servicio (0.425%)
+  // Sub-fila inferior: Comisión x Servicio (porcentaje dinámico)
   ctx.fillStyle = '#475569';
   ctx.font = 'bold 13.5px "Segoe UI", Arial, sans-serif';
-  ctx.fillText('COMISIÓN X SERVICIO (0.425%)', card2X + 24, curY + 116);
+  ctx.fillText(`COMISIÓN X SERVICIO (${feePercent}%)`, card2X + 24, curY + 116);
 
   ctx.textAlign = 'right';
   ctx.fillStyle = '#6D28D9';
@@ -2145,7 +2848,7 @@ function generateFiscalInvoice({ cycleId, cycleName, clientName, bankLabel, star
 
   ctx.fillStyle = '#334155';
   ctx.font = '600 16px "Segoe UI", Arial, sans-serif';
-  ctx.fillText('USDT Netos (descontada Comisión Binance) menos 0.425% de comisión de servicio', innerX + 32, curY + 138);
+  ctx.fillText(`USDT Netos (descontada Comisión Binance) menos ${feePercent}% de comisión de servicio`, innerX + 32, curY + 138);
 
   // Sello de Estado Fiscal a la derecha dentro del recuadro
   const stampW = 220;
@@ -2208,11 +2911,16 @@ function generateFiscalInvoice({ cycleId, cycleName, clientName, bankLabel, star
 window.exportSavedCycleExcel = function (cycleId) {
   const found = (state.cycleHistory || []).find((c) => c.id === cycleId);
   if (!found) return;
+  const feePct = normalizeFeePercent(
+    found.serviceFeePercent !== undefined ? found.serviceFeePercent : (found.summary && found.summary.serviceFeePercent),
+    0.425
+  );
   generateDetailedExcelReport({
     cycleName: found.name,
     bankLabel: found.payMethod || 'Banesco',
     startTime: found.startTime,
     endTime: found.endTime,
+    serviceFeePercent: feePct,
     summary: found.summary || {},
     orders: found.orders || []
   });
@@ -2220,17 +2928,17 @@ window.exportSavedCycleExcel = function (cycleId) {
 
 // Exportar órdenes de la pestaña actual a un libro de Excel (.xls) súper organizado y detallado
 function exportCurrentOrdersToCsv() {
-  const { bankLabel, summary: s, orders } = getDisplayedData();
+  const { bankName, bankLabel, serviceFeePercent, summary: s, orders } = getDisplayedData();
   if (!orders || orders.length === 0) {
     showAlert('⚠️ No hay órdenes en la pestaña actual para exportar.', 'info');
     return;
   }
 
-  const activeCycle = state.activeCycles[state.selectedBank];
+  const activeCycle = getCurrentActiveCycle();
   const histCycle = state.viewingHistoryCycle;
   const cycleName = activeCycle
     ? activeCycle.name
-    : (histCycle ? histCycle.name : `Ciclo ${state.selectedBank}`);
+    : (histCycle ? histCycle.name : `Ciclo ${bankName || state.selectedBank}`);
   const startTime = activeCycle
     ? activeCycle.startTime
     : (histCycle ? histCycle.startTime : s.startTime);
@@ -2240,16 +2948,23 @@ function exportCurrentOrdersToCsv() {
 
   generateDetailedExcelReport({
     cycleName,
-    bankLabel: state.selectedBank,
+    bankLabel: bankName || state.selectedBank,
     startTime,
     endTime,
+    serviceFeePercent,
     summary: s,
     orders
   });
 }
 
-function generateDetailedExcelReport({ cycleName, bankLabel, startTime, endTime, summary: s, orders }) {
+function generateDetailedExcelReport({ cycleName, bankLabel, startTime, endTime, serviceFeePercent, summary: s, orders }) {
   const isOperator = isOperatorRole();
+  const feePercent = normalizeFeePercent(
+    serviceFeePercent !== undefined ? serviceFeePercent : s.serviceFeePercent,
+    0.425
+  );
+  const feeRate = feePercent / 100;
+
   const totalVes = Number(s.totalVes || 0);
   const totalUsdtGross = Number(s.totalUsdtGross || 0);
   const totalUsdtNet = Number(s.totalUsdtNet || 0);
@@ -2260,7 +2975,7 @@ function generateDetailedExcelReport({ cycleName, bankLabel, startTime, endTime,
   const avgRateNet = Number(s.avgRateNet || (totalUsdtNet > 0 ? totalVes / totalUsdtNet : 0));
   const totalMyCommissionUsdt = s.totalMyCommissionUsdt !== undefined
     ? Number(s.totalMyCommissionUsdt)
-    : totalUsdtNet * 0.00425;
+    : totalUsdtNet * feeRate;
   const totalMyCommissionVes = s.totalMyCommissionVes !== undefined
     ? Number(s.totalMyCommissionVes)
     : totalMyCommissionUsdt * avgRateGross;
@@ -2357,9 +3072,9 @@ function generateDetailedExcelReport({ cycleName, bankLabel, startTime, endTime,
           <td colspan="2" style="border:1px solid #94a3b8; padding:5px; color:#334155;">TOTAL VES PAGADOS</td>
           <td colspan="2" style="border:1px solid #94a3b8; padding:5px; color:#334155;">TASA PROMEDIO</td>
           <td colspan="2" style="border:1px solid #94a3b8; padding:5px; color:#334155;">NETO COMPRADO</td>
-          <td colspan="2" style="border:1px solid #94a3b8; padding:5px; color:#0e7490;">ENVIAR AL CLIENTE (-0.425%)</td>
+          <td colspan="2" style="border:1px solid #94a3b8; padding:5px; color:#0e7490;">ENVIAR AL CLIENTE (-${feePercent}%)</td>
           <td colspan="2" style="border:1px solid #94a3b8; padding:5px; color:#b91c1c;">COMISIÓN BINANCE</td>
-          <td colspan="2" style="border:1px solid #94a3b8; padding:5px; color:#7e22ce;">COMISIÓN X SERVICIO (0.425%)</td>
+          <td colspan="2" style="border:1px solid #94a3b8; padding:5px; color:#7e22ce;">COMISIÓN X SERVICIO (${feePercent}%)</td>
         </tr>
         <tr style="background-color:#ffffff; text-align:center; font-size:10.5pt; font-weight:bold;">
           <td colspan="2" style="border:1px solid #94a3b8; padding:7px; color:#b45309;">${formatVes(totalVes)}</td>

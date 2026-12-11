@@ -61,11 +61,21 @@ function mergeConfig(localCfg = {}, liveCfg = {}) {
   const older = liveTime >= localTime ? localCfg : liveCfg;
   return {
     defaultPayMethod: newer.defaultPayMethod || older.defaultPayMethod || 'Banesco',
-    serviceFeePercent: newer.serviceFeePercent !== undefined ? newer.serviceFeePercent : 0.425,
+    serviceFeePercent: newer.serviceFeePercent !== undefined
+      ? newer.serviceFeePercent
+      : (older.serviceFeePercent !== undefined ? older.serviceFeePercent : 0.425),
     apiKey: newer.apiKey || older.apiKey || '',
     secretKey: newer.secretKey || older.secretKey || '',
     updatedAt: Math.max(localTime, liveTime)
   };
+}
+
+function mergeIdSet(localArr = [], liveArr = [], deletedSet = new Set()) {
+  const set = new Set();
+  for (const id of [...(Array.isArray(localArr) ? localArr : []), ...(Array.isArray(liveArr) ? liveArr : [])]) {
+    if (id && !deletedSet.has(id)) set.add(id);
+  }
+  return Array.from(set);
 }
 
 function mergeDataStates(localSeed, liveCloud) {
@@ -90,6 +100,7 @@ function mergeDataStates(localSeed, liveCloud) {
         ...m,
         config: mergeConfig({}, m.config),
         clients: mergeArrayById([], m.clients, deletedSet),
+        sharedClientIds: mergeIdSet([], m.sharedClientIds, deletedSet),
         cycleHistory: mergeArrayById([], m.cycleHistory, deletedSet)
       });
     } else {
@@ -100,6 +111,7 @@ function mergeDataStates(localSeed, liveCloud) {
         ...base,
         config: mergeConfig(prev.config, m.config),
         clients: mergeArrayById(prev.clients, m.clients, deletedSet),
+        sharedClientIds: mergeIdSet(prev.sharedClientIds, m.sharedClientIds, deletedSet),
         activeCycles: {
           'Banesco': (m.activeCycles && m.activeCycles['Banesco']) || (prev.activeCycles && prev.activeCycles['Banesco']) || null,
           'Banco de Venezuela': (m.activeCycles && m.activeCycles['Banco de Venezuela']) || (prev.activeCycles && prev.activeCycles['Banco de Venezuela']) || null
@@ -110,6 +122,7 @@ function mergeDataStates(localSeed, liveCloud) {
   }
 
   const clients = mergeArrayById(localSeed.clients, liveCloud.clients, deletedSet);
+  const sharedClientIds = mergeIdSet(localSeed.sharedClientIds, liveCloud.sharedClientIds, deletedSet);
   const cycleHistory = mergeArrayById(localSeed.cycleHistory, liveCloud.cycleHistory, deletedSet);
 
   const liveActive = liveCloud.activeCycles || {};
@@ -119,6 +132,7 @@ function mergeDataStates(localSeed, liveCloud) {
     config: mergedConfig,
     merchants: Array.from(merchantMap.values()),
     clients,
+    sharedClientIds,
     activeCycles: {
       'Banesco': liveActive['Banesco'] !== undefined ? liveActive['Banesco'] : (localActive['Banesco'] || null),
       'Banco de Venezuela': liveActive['Banco de Venezuela'] !== undefined ? liveActive['Banco de Venezuela'] : (localActive['Banco de Venezuela'] || null)
@@ -136,7 +150,7 @@ async function fetchLiveCloudState() {
   for (const url of LIVE_URLS) {
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 6000);
+      const timeout = setTimeout(() => controller.abort(), 25000);
       const res = await fetch(url, {
         method: 'GET',
         headers: { 'x-admin-key': ADMIN_PASSWORD },

@@ -8,9 +8,99 @@ const PORT = Number(process.env.PORT) || 3000;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '09009001009';
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.createHash('sha256').update(`p2p_secret_${ADMIN_PASSWORD}_monitor_usdt_v1`).digest('hex');
 const DATA_FILE = process.env.DATA_FILE ? path.resolve(process.env.DATA_FILE) : path.join(__dirname, 'data.json');
-const SEED_ENC_FILE = path.join(__dirname, 'seed.enc');
+const SEED_ENC_FILE = process.env.SEED_ENC_FILE ? path.resolve(process.env.SEED_ENC_FILE) : path.join(__dirname, 'seed.enc');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const BINANCE_BASE_URL = process.env.BINANCE_BASE_URL || 'https://api.binance.com';
+
+const ALLOWED_SERVICE_FEES = [0.425, 0.325, 0.2];
+
+function normalizeServiceFeePercent(val, fallback = 0.425) {
+  const num = Number(val);
+  if (Number.isFinite(num)) {
+    const matched = ALLOWED_SERVICE_FEES.find((f) => Math.abs(f - num) < 1e-6);
+    if (matched !== undefined) return matched;
+  }
+  const fb = Number(fallback);
+  const matchedFb = ALLOWED_SERVICE_FEES.find((f) => Math.abs(f - fb) < 1e-6);
+  return matchedFb !== undefined ? matchedFb : 0.425;
+}
+
+function formatServiceFeeLabel(val) {
+  const pct = normalizeServiceFeePercent(val, 0.425);
+  return `${pct}%`;
+}
+
+// Recalcular comisión de servicio y monto líquido al cliente de un ciclo usando un porcentaje específico
+function recalculateCycleWithFee(cycle, targetFeePercent) {
+  if (!cycle) return cycle;
+  const s = cycle.summary || {};
+  const feePercent = normalizeServiceFeePercent(
+    targetFeePercent !== undefined
+      ? targetFeePercent
+      : (cycle.serviceFeePercent !== undefined ? cycle.serviceFeePercent : s.serviceFeePercent),
+    0.425
+  );
+  const feeRate = feePercent / 100;
+
+  const totalVes = Number(s.totalVes || 0);
+  const totalUsdtGross = Number(s.totalUsdtGross || 0);
+  const totalCommissionUsdt = Number(s.totalCommissionUsdt || 0);
+  const totalCommissionVes = Number(s.totalCommissionVes || 0);
+  const totalUsdtNet = totalUsdtGross > 0
+    ? Math.max(0, totalUsdtGross - totalCommissionUsdt)
+    : Number(s.totalUsdtNet || 0);
+  const avgRateGross = totalUsdtGross > 0 ? totalVes / totalUsdtGross : Number(s.avgRateGross || 0);
+  const avgRateNet = totalUsdtNet > 0 ? totalVes / totalUsdtNet : Number(s.avgRateNet || 0);
+
+  const totalMyCommissionUsdt = totalUsdtNet * feeRate;
+  const totalMyCommissionVes = totalMyCommissionUsdt * avgRateGross;
+  const totalClientFeeUsdt = totalMyCommissionUsdt;
+  const totalClientFeeVes = totalMyCommissionVes;
+  const totalClientUsdt = Math.max(0, totalUsdtNet - totalMyCommissionUsdt);
+  const avgRateClient = totalClientUsdt > 0 ? totalVes / totalClientUsdt : 0;
+
+  const updatedOrders = Array.isArray(cycle.orders)
+    ? cycle.orders.map((o) => {
+        const amt = Number(o.amountUsdt || 0);
+        const comm = Number(o.commissionUsdt || 0);
+        const net = Math.max(0, amt - comm);
+        const uPrice = Number(o.unitPrice || avgRateGross || 0);
+        const myCommUsdt = net * feeRate;
+        return {
+          ...o,
+          netUsdt: net,
+          clientFeeUsdt: myCommUsdt,
+          clientFeeVes: myCommUsdt * uPrice,
+          myCommissionUsdt: myCommUsdt,
+          myCommissionVes: myCommUsdt * uPrice,
+          clientUsdt: Math.max(0, net - myCommUsdt)
+        };
+      })
+    : [];
+
+  return {
+    ...cycle,
+    serviceFeePercent: feePercent,
+    summary: {
+      ...s,
+      serviceFeePercent: feePercent,
+      totalVes,
+      totalUsdtGross,
+      totalUsdtNet,
+      totalCommissionUsdt,
+      totalCommissionVes,
+      totalClientFeeUsdt,
+      totalClientFeeVes,
+      totalMyCommissionUsdt,
+      totalMyCommissionVes,
+      totalClientUsdt,
+      avgRateGross,
+      avgRateNet,
+      avgRateClient
+    },
+    orders: updatedOrders
+  };
+}
 
 // Cifrado AES-256-GCM para respaldar configuración/clientes en seed.enc sin exponer texto plano en GitHub
 function getEncryptionKey() {
@@ -104,6 +194,7 @@ function loadData() {
     },
     merchants: [],
     clients: [],
+    sharedClientIds: [],
     activeCycles: {
       'Banesco': null,
       'Banco de Venezuela': null
@@ -151,73 +242,27 @@ function loadData() {
       activeCycles[methodKey] = parsed.activeCycle;
     }
 
-    // Recalcular ciclos guardados para que reflejen el esquema donde el cliente cubre la comisión de Binance
-    // y la comisión de servicio (0.425% sobre USDT Netos) queda íntegra para el operador
+    // Normalizar ciclos guardados respetando el porcentaje de servicio de cada ciclo (0.425%, 0.325% o 0.2%)
+    // y preservando nombres personalizados/fusionados sin borrar facturas ni datos previos.
     const upgradeSavedCycles = (historyList) => {
       if (!Array.isArray(historyList)) return [];
       return historyList.map((cycle) => {
         if (!cycle || !cycle.summary) return cycle;
-        const s = cycle.summary;
-        const totalVes = Number(s.totalVes || 0);
-        const totalUsdtGross = Number(s.totalUsdtGross || 0);
-        const totalCommissionUsdt = Number(s.totalCommissionUsdt || 0);
-        const totalCommissionVes = Number(s.totalCommissionVes || 0);
-        const totalUsdtNet = totalUsdtGross > 0
-          ? Math.max(0, totalUsdtGross - totalCommissionUsdt)
-          : Number(s.totalUsdtNet || 0);
-        const avgRateGross = totalUsdtGross > 0 ? totalVes / totalUsdtGross : Number(s.avgRateGross || 0);
-        const avgRateNet = totalUsdtNet > 0 ? totalVes / totalUsdtNet : Number(s.avgRateNet || 0);
+        const recalculated = recalculateCycleWithFee(cycle, cycle.serviceFeePercent !== undefined ? cycle.serviceFeePercent : cycle.summary.serviceFeePercent);
 
-        const totalMyCommissionUsdt = totalUsdtNet * 0.00425;
-        const totalMyCommissionVes = totalMyCommissionUsdt * avgRateGross;
-        const totalClientFeeUsdt = totalMyCommissionUsdt;
-        const totalClientFeeVes = totalMyCommissionVes;
-        const totalClientUsdt = Math.max(0, totalUsdtNet - totalMyCommissionUsdt);
-        const avgRateClient = totalClientUsdt > 0 ? totalVes / totalClientUsdt : 0;
-
-        const updatedOrders = Array.isArray(cycle.orders)
-          ? cycle.orders.map((o) => {
-              const amt = Number(o.amountUsdt || 0);
-              const comm = Number(o.commissionUsdt || 0);
-              const net = Math.max(0, amt - comm);
-              const uPrice = Number(o.unitPrice || avgRateGross || 0);
-              const myCommUsdt = net * 0.00425;
-              return {
-                ...o,
-                netUsdt: net,
-                clientFeeUsdt: myCommUsdt,
-                clientFeeVes: myCommUsdt * uPrice,
-                myCommissionUsdt: myCommUsdt,
-                myCommissionVes: myCommUsdt * uPrice,
-                clientUsdt: Math.max(0, net - myCommUsdt)
-              };
-            })
-          : [];
-
-        const fixedStart = Number(cycle.startTime || cycle.createdAt || 0);
-        let fixedName = cycle.name;
-        if (fixedStart > 0) {
-          const datePart = `${new Date(fixedStart).toLocaleDateString('es-VE', { timeZone: 'America/Caracas' })} ${new Date(fixedStart).toLocaleTimeString('es-VE', { timeZone: 'America/Caracas', hour: '2-digit', minute: '2-digit' })}`;
-          const cName = cycle.clientName && cycle.clientName !== 'General' ? cycle.clientName : '';
-          fixedName = cName ? `${cName} (${datePart})` : `Ciclo ${datePart}`;
+        let fixedName = recalculated.name;
+        if (!recalculated.isMerged && !recalculated.customName) {
+          const fixedStart = Number(recalculated.startTime || recalculated.createdAt || 0);
+          if (fixedStart > 0) {
+            const datePart = `${new Date(fixedStart).toLocaleDateString('es-VE', { timeZone: 'America/Caracas' })} ${new Date(fixedStart).toLocaleTimeString('es-VE', { timeZone: 'America/Caracas', hour: '2-digit', minute: '2-digit' })}`;
+            const cName = recalculated.clientName && recalculated.clientName !== 'General' ? recalculated.clientName : '';
+            fixedName = cName ? `${cName} (${datePart})` : `Ciclo ${datePart}`;
+          }
         }
 
         return {
-          ...cycle,
-          name: fixedName,
-          summary: {
-            ...s,
-            totalUsdtNet,
-            totalClientFeeUsdt,
-            totalClientFeeVes,
-            totalMyCommissionUsdt,
-            totalMyCommissionVes,
-            totalClientUsdt,
-            avgRateGross,
-            avgRateNet,
-            avgRateClient
-          },
-          orders: updatedOrders
+          ...recalculated,
+          name: fixedName
         };
       });
     };
@@ -230,8 +275,14 @@ function loadData() {
           email: m.email || '',
           password: m.password,
           createdAt: m.createdAt || Date.now(),
-          config: { ...defaultData.config, ...(m.config || {}) },
+          updatedAt: m.updatedAt || m.createdAt || Date.now(),
+          config: {
+            ...defaultData.config,
+            ...(m.config || {}),
+            serviceFeePercent: normalizeServiceFeePercent(m.config && m.config.serviceFeePercent, 0.425)
+          },
           clients: Array.isArray(m.clients) ? m.clients : [],
+          sharedClientIds: Array.isArray(m.sharedClientIds) ? Array.from(new Set(m.sharedClientIds.filter(Boolean))) : [],
           activeCycles: {
             'Banesco': null,
             'Banco de Venezuela': null,
@@ -245,11 +296,13 @@ function loadData() {
       config: {
         ...defaultData.config,
         ...(parsed.config || {}),
+        serviceFeePercent: normalizeServiceFeePercent(parsed.config && parsed.config.serviceFeePercent, 0.425),
         apiKey: (parsed.config && parsed.config.apiKey) || defaultData.config.apiKey,
         secretKey: (parsed.config && parsed.config.secretKey) || defaultData.config.secretKey
       },
       merchants,
       clients: Array.isArray(parsed.clients) ? parsed.clients : [],
+      sharedClientIds: Array.isArray(parsed.sharedClientIds) ? Array.from(new Set(parsed.sharedClientIds.filter(Boolean))) : [],
       activeCycles,
       cycleHistory: upgradeSavedCycles(parsed.cycleHistory),
       deletedIds: Array.isArray(parsed.deletedIds) ? parsed.deletedIds : [],
@@ -268,6 +321,125 @@ function getWorkspace(data, authSession) {
     if (found) return found;
   }
   return data; // Workspace principal del ADMIN Supremo
+}
+
+function getOperatorId(authSession) {
+  return authSession && authSession.merchantId ? authSession.merchantId : 'ADMIN';
+}
+
+function getAllOperators(data) {
+  const list = [
+    {
+      id: 'ADMIN',
+      merchantId: null,
+      name: 'Admin Supremo',
+      ws: data
+    }
+  ];
+  for (const m of data.merchants || []) {
+    list.push({
+      id: m.id,
+      merchantId: m.id,
+      name: m.name || 'Comerciante',
+      ws: m
+    });
+  }
+  return list;
+}
+
+function getOperatorById(data, operatorId) {
+  return getAllOperators(data).find((op) => op.id === operatorId) || null;
+}
+
+function findClientGlobally(data, clientId) {
+  if (!clientId) return null;
+  for (const op of getAllOperators(data)) {
+    const found = (op.ws.clients || []).find((c) => c.id === clientId);
+    if (found) {
+      return {
+        client: found,
+        ownerOperatorId: op.id,
+        ownerMerchantId: op.merchantId,
+        ownerName: op.name,
+        ownerWs: op.ws
+      };
+    }
+  }
+  return null;
+}
+
+function findClientByPasswordGlobally(data, candidatePassword) {
+  const pass = String(candidatePassword || '').trim();
+  if (!pass) return null;
+  for (const op of getAllOperators(data)) {
+    const found = (op.ws.clients || []).find((c) => String(c.password) === pass);
+    if (found) {
+      return {
+        client: found,
+        ownerOperatorId: op.id,
+        ownerMerchantId: op.merchantId,
+        ownerName: op.name,
+        ownerWs: op.ws
+      };
+    }
+  }
+  return null;
+}
+
+// Listar clientes disponibles en el workspace de un operador (propios + compartidos por otros comerciantes)
+function getWorkspaceClients(data, authSession) {
+  const myOpId = getOperatorId(authSession);
+  const ws = getWorkspace(data, authSession);
+  const allOps = getAllOperators(data);
+  const result = [];
+  const seenIds = new Set();
+
+  // 1) Clientes propios
+  for (const c of ws.clients || []) {
+    if (!c || !c.id || seenIds.has(c.id)) continue;
+    seenIds.add(c.id);
+    const sharedWith = allOps
+      .filter((op) => op.id !== myOpId && Array.isArray(op.ws.sharedClientIds) && op.ws.sharedClientIds.includes(c.id))
+      .map((op) => ({ operatorId: op.id, operatorName: op.name }));
+
+    result.push({
+      ...c,
+      isShared: false,
+      ownerOperatorId: myOpId,
+      ownerName: getOperatorById(data, myOpId)?.name || 'Admin Supremo',
+      sharedWith
+    });
+  }
+
+  // 2) Clientes compartidos vinculados a este workspace
+  for (const sharedId of ws.sharedClientIds || []) {
+    if (!sharedId || seenIds.has(sharedId)) continue;
+    const found = findClientGlobally(data, sharedId);
+    if (!found) continue;
+    seenIds.add(sharedId);
+    result.push({
+      id: found.client.id,
+      name: found.client.name,
+      password: authSession.role === 'ADMIN' ? found.client.password : '',
+      createdAt: found.client.createdAt,
+      isShared: true,
+      ownerOperatorId: found.ownerOperatorId,
+      ownerName: found.ownerName,
+      sharedWith: []
+    });
+  }
+
+  return result;
+}
+
+function getShareableOperatorsList(data, authSession) {
+  const myOpId = getOperatorId(authSession);
+  return getAllOperators(data)
+    .filter((op) => op.id !== myOpId)
+    .map((op) => ({
+      id: op.id,
+      name: op.name
+    }));
 }
 
 // Verificar que una clave no esté repetida en ningún rol (Admin, Comerciantes ni Clientes)
@@ -608,12 +780,15 @@ function buildOrderSummary(orders, {
   fiatFilter = 'VES',
   includePaidPending = true,
   preExistingCompletedIds = [],
-  targetVes = null
+  targetVes = null,
+  serviceFeePercent = 0.425
 }) {
   const startMs = Number(startTime || 0);
   const endMs = Number(endTime || Date.now()) + 120000;
   const excludedSet = new Set(Array.isArray(preExistingCompletedIds) ? preExistingCompletedIds : []);
   const numericTargetVes = Number(targetVes) > 0 ? Number(targetVes) : 0;
+  const feePercent = normalizeServiceFeePercent(serviceFeePercent, 0.425);
+  const feeRate = feePercent / 100;
 
   const validInPeriod = orders.filter((o) => {
     if (o.tradeType !== 'BUY') return false;
@@ -660,7 +835,7 @@ function buildOrderSummary(orders, {
         const cappedCommissionUsdt = o.commissionUsdt * ratio;
         const cappedCommissionVes = o.commissionVes * ratio;
         const cappedNetUsdt = o.netUsdt * ratio;
-        const cappedMyCommUsdt = cappedNetUsdt * 0.00425;
+        const cappedMyCommUsdt = cappedNetUsdt * feeRate;
         const cappedClientFeeUsdt = cappedMyCommUsdt;
         cappedList.push({
           ...o,
@@ -708,9 +883,9 @@ function buildOrderSummary(orders, {
 
   // Esquema donde el cliente cubre la comisión de Binance:
   // - Los USDT Netos comprados (totalUsdtNet) ya tienen descontada la comisión de Binance.
-  // - La comisión de servicio (totalMyCommissionUsdt) es el 0.425% íntegro sobre totalUsdtNet.
-  // - Al cliente se le envía totalUsdtNet menos ese 0.425% de comisión de servicio.
-  const totalMyCommissionUsdt = totalUsdtNet * 0.00425;
+  // - La comisión de servicio (totalMyCommissionUsdt) es el porcentaje seleccionado (0.425%, 0.325% o 0.2%) sobre totalUsdtNet.
+  // - Al cliente se le envía totalUsdtNet menos esa comisión de servicio.
+  const totalMyCommissionUsdt = totalUsdtNet * feeRate;
   const totalMyCommissionVes = totalMyCommissionUsdt * avgRateGross;
   const totalClientFeeUsdt = totalMyCommissionUsdt;
   const totalClientFeeVes = totalMyCommissionVes;
@@ -719,6 +894,7 @@ function buildOrderSummary(orders, {
 
   return {
     summary: {
+      serviceFeePercent: feePercent,
       orderCount: filteredOrders.length,
       completedCount,
       paidPendingCount,
@@ -783,13 +959,20 @@ function maskKey(key) {
 }
 
 // Verificar si un ciclo pertenece al operador actual (ADMIN/MERCHANT) o a un cliente específico
-function cycleBelongsToClient(cycle, authSession) {
+function cycleBelongsToClient(cycle, authSession, workspaceMerchantId = null) {
   if (!cycle || !authSession) return false;
   if (authSession.role === 'ADMIN' || authSession.role === 'MERCHANT') return true;
-  if (cycle.clientId && authSession.clientId && cycle.clientId === authSession.clientId) {
-    return true;
+  if (cycle.clientId && authSession.clientId) {
+    return cycle.clientId === authSession.clientId;
   }
-  if (cycle.clientName && authSession.userName && cycle.clientName.toLowerCase() === authSession.userName.toLowerCase()) {
+  // Fallback heredado solo dentro del workspace dueño del cliente si el ciclo antiguo no tenía clientId
+  if (
+    !cycle.clientId &&
+    (workspaceMerchantId || null) === (authSession.merchantId || null) &&
+    cycle.clientName &&
+    authSession.userName &&
+    cycle.clientName.toLowerCase() === authSession.userName.toLowerCase()
+  ) {
     return true;
   }
   return false;
@@ -957,6 +1140,7 @@ const server = http.createServer(async (req, res) => {
           serviceFeePercent: 0.425
         },
         clients: [],
+        sharedClientIds: [],
         activeCycles: {
           'Banesco': null,
           'Banco de Venezuela': null
@@ -1042,6 +1226,7 @@ const server = http.createServer(async (req, res) => {
           userName: authSession.userName,
           clientId: null,
           merchantId: authSession.merchantId || null,
+          operatorId: getOperatorId(authSession),
           pingMs,
           fundingBalance,
           config: {
@@ -1049,20 +1234,67 @@ const server = http.createServer(async (req, res) => {
             apiKeyMasked: maskKey(ws.config.apiKey),
             apiKey: ws.config.apiKey || '',
             secretKey: ws.config.secretKey || '',
-            defaultPayMethod: ws.config.defaultPayMethod || 'Banesco'
+            defaultPayMethod: ws.config.defaultPayMethod || 'Banesco',
+            serviceFeePercent: normalizeServiceFeePercent(ws.config.serviceFeePercent, 0.425)
           },
           merchants: merchantsSummary,
-          clients: ws.clients || [],
+          shareableOperators: getShareableOperatorsList(data, authSession),
+          clients: getWorkspaceClients(data, authSession),
           activeCycles: ws.activeCycles,
           cycleHistory: ws.cycleHistory
         });
       } else {
-        // Vista exclusiva del Cliente: solo ve los ciclos activos y cerrados a su nombre dentro del workspace de su operador
+        // Vista exclusiva del Cliente: busca sus ciclos activos y cerrados a través de TODOS los operadores (Admin y Comerciantes que lo compartan)
+        const allOps = getAllOperators(data);
+        const clientActiveCyclesList = [];
         const clientActiveCycles = {
-          'Banesco': cycleBelongsToClient(ws.activeCycles['Banesco'], authSession) ? ws.activeCycles['Banesco'] : null,
-          'Banco de Venezuela': cycleBelongsToClient(ws.activeCycles['Banco de Venezuela'], authSession) ? ws.activeCycles['Banco de Venezuela'] : null
+          'Banesco': null,
+          'Banco de Venezuela': null
         };
-        const clientHistory = (ws.cycleHistory || []).filter((c) => cycleBelongsToClient(c, authSession));
+        const clientHistory = [];
+        let anyHasCredentials = false;
+
+        for (const op of allOps) {
+          const opHasCreds = Boolean(op.ws.config && op.ws.config.apiKey && op.ws.config.secretKey);
+          if (op.merchantId === (authSession.merchantId || null) && opHasCreds) {
+            anyHasCredentials = true;
+          }
+
+          for (const bankKey of ['Banesco', 'Banco de Venezuela']) {
+            const ac = op.ws.activeCycles && op.ws.activeCycles[bankKey];
+            if (ac && cycleBelongsToClient(ac, authSession, op.merchantId)) {
+              if (opHasCreds) anyHasCredentials = true;
+              const enrichedCycle = {
+                ...ac,
+                operatorId: op.id,
+                operatorName: op.name,
+                serviceFeePercent: normalizeServiceFeePercent(ac.serviceFeePercent, op.ws.config && op.ws.config.serviceFeePercent)
+              };
+              clientActiveCyclesList.push({
+                key: `${op.id}::${bankKey}`,
+                operatorId: op.id,
+                operatorName: op.name,
+                bank: bankKey,
+                cycle: enrichedCycle
+              });
+              if (!clientActiveCycles[bankKey]) {
+                clientActiveCycles[bankKey] = enrichedCycle;
+              }
+            }
+          }
+
+          for (const hc of op.ws.cycleHistory || []) {
+            if (cycleBelongsToClient(hc, authSession, op.merchantId)) {
+              clientHistory.push({
+                ...hc,
+                operatorId: hc.operatorId || op.id,
+                operatorName: hc.operatorName || op.name
+              });
+            }
+          }
+        }
+
+        clientHistory.sort((a, b) => Number(b.endTime || b.startTime || 0) - Number(a.endTime || a.startTime || 0));
 
         return sendJson(res, 200, {
           ok: true,
@@ -1072,12 +1304,15 @@ const server = http.createServer(async (req, res) => {
           merchantId: authSession.merchantId || null,
           pingMs,
           config: {
-            hasCredentials: Boolean(ws.config.apiKey && ws.config.secretKey),
-            defaultPayMethod: 'Banesco'
+            hasCredentials: anyHasCredentials,
+            defaultPayMethod: 'Banesco',
+            serviceFeePercent: 0.425
           },
           merchants: [],
+          shareableOperators: [],
           clients: [],
           activeCycles: clientActiveCycles,
+          clientActiveCyclesList,
           cycleHistory: clientHistory
         });
       }
@@ -1123,6 +1358,7 @@ const server = http.createServer(async (req, res) => {
           serviceFeePercent: 0.425
         },
         clients: [],
+        sharedClientIds: [],
         activeCycles: {
           'Banesco': null,
           'Banco de Venezuela': null
@@ -1240,6 +1476,14 @@ const server = http.createServer(async (req, res) => {
       }
 
       const data = loadData();
+      const existingClientMatch = findClientByPasswordGlobally(data, password);
+      if (existingClientMatch) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: `Esa clave ya pertenece al cliente "${existingClientMatch.client.name}" (${existingClientMatch.ownerName}). Si deseas compartirlo, usa el botón "🤝 Vincular Cliente Existente" con su clave.`
+        });
+      }
+
       const conflict = findPasswordConflict(data, password);
       if (conflict) {
         return sendJson(res, 400, { ok: false, error: `Esa clave ya está en uso por ${conflict}. Usa una clave única.` });
@@ -1259,11 +1503,119 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         message: `Cliente "${name}" registrado correctamente.`,
-        clients: ws.clients
+        clients: getWorkspaceClients(data, authSession),
+        shareableOperators: getShareableOperatorsList(data, authSession)
       });
     }
 
-    // 1c. Actualizar clave (o nombre) de un Cliente registrado (ADMIN o MERCHANT)
+    // 1b-II. Vincular un cliente ya existente (de otro comerciante o Admin) por su clave de acceso para compartirlo
+    if (req.method === 'POST' && pathname === '/api/clients/link') {
+      const body = await readJsonBody(req);
+      const password = String(body.password || '').trim();
+
+      if (!password) {
+        return sendJson(res, 400, { ok: false, error: 'Ingresa la clave de acceso del cliente que deseas vincular.' });
+      }
+
+      const data = loadData();
+      const ws = getWorkspace(data, authSession);
+      const myOpId = getOperatorId(authSession);
+      const match = findClientByPasswordGlobally(data, password);
+
+      if (!match) {
+        return sendJson(res, 404, {
+          ok: false,
+          error: 'No existe ningún cliente registrado con esa clave de acceso.'
+        });
+      }
+
+      if (match.ownerOperatorId === myOpId) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: `El cliente "${match.client.name}" ya es tuyo y está en tu lista de clientes.`
+        });
+      }
+
+      if (!Array.isArray(ws.sharedClientIds)) ws.sharedClientIds = [];
+      if (ws.sharedClientIds.includes(match.client.id)) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: `El cliente "${match.client.name}" ya está vinculado a tu cuenta.`
+        });
+      }
+
+      ws.sharedClientIds.push(match.client.id);
+      if (ws !== data) ws.updatedAt = Date.now();
+      saveData(data);
+
+      return sendJson(res, 200, {
+        ok: true,
+        message: `Cliente "${match.client.name}" (de ${match.ownerName}) vinculado correctamente. Ahora ambos pueden subirle Bs. con ciclos independientes.`,
+        clients: getWorkspaceClients(data, authSession),
+        shareableOperators: getShareableOperatorsList(data, authSession)
+      });
+    }
+
+    // 1b-III. Compartir o dejar de compartir un cliente propio con otro Comerciante / Admin
+    if (req.method === 'POST' && pathname === '/api/clients/share') {
+      const body = await readJsonBody(req);
+      const clientId = String(body.clientId || '').trim();
+      const targetOperatorId = String(body.targetOperatorId || '').trim();
+      const shouldShare = body.shared !== false;
+
+      if (!clientId || !targetOperatorId) {
+        return sendJson(res, 400, { ok: false, error: 'Debes indicar el cliente y el comerciante destino.' });
+      }
+
+      const data = loadData();
+      const ws = getWorkspace(data, authSession);
+      const myOpId = getOperatorId(authSession);
+
+      // Verificar que el cliente pertenezca al operador actual (o sea ADMIN Supremo)
+      let ownerClient = (ws.clients || []).find((c) => c.id === clientId);
+      if (!ownerClient && authSession.role === 'ADMIN') {
+        const globalMatch = findClientGlobally(data, clientId);
+        if (globalMatch) ownerClient = globalMatch.client;
+      }
+      if (!ownerClient) {
+        return sendJson(res, 404, { ok: false, error: 'Solo puedes compartir tus propios clientes registrados.' });
+      }
+
+      if (targetOperatorId === myOpId) {
+        return sendJson(res, 400, { ok: false, error: 'No puedes compartir un cliente contigo mismo.' });
+      }
+
+      const targetOp = getOperatorById(data, targetOperatorId);
+      if (!targetOp) {
+        return sendJson(res, 404, { ok: false, error: 'Comerciante destino no encontrado.' });
+      }
+
+      if (!Array.isArray(targetOp.ws.sharedClientIds)) {
+        targetOp.ws.sharedClientIds = [];
+      }
+
+      if (shouldShare) {
+        if (!targetOp.ws.sharedClientIds.includes(clientId)) {
+          targetOp.ws.sharedClientIds.push(clientId);
+        }
+      } else {
+        targetOp.ws.sharedClientIds = targetOp.ws.sharedClientIds.filter((id) => id !== clientId);
+      }
+
+      if (targetOp.ws !== data) targetOp.ws.updatedAt = Date.now();
+      saveData(data);
+
+      return sendJson(res, 200, {
+        ok: true,
+        message: shouldShare
+          ? `Cliente "${ownerClient.name}" compartido con "${targetOp.name}".`
+          : `Se dejó de compartir "${ownerClient.name}" con "${targetOp.name}".`,
+        clients: getWorkspaceClients(data, authSession),
+        shareableOperators: getShareableOperatorsList(data, authSession)
+      });
+    }
+
+    // 1c. Actualizar clave (o nombre) de un Cliente registrado (ADMIN o MERCHANT dueño)
     if (req.method === 'PUT' && pathname.startsWith('/api/clients/')) {
       const clientId = decodeURIComponent(pathname.replace('/api/clients/', ''));
       const body = await readJsonBody(req);
@@ -1278,7 +1630,7 @@ const server = http.createServer(async (req, res) => {
       const ws = getWorkspace(data, authSession);
       const targetClient = (ws.clients || []).find((c) => c.id === clientId);
       if (!targetClient) {
-        return sendJson(res, 404, { ok: false, error: 'Cliente no encontrado.' });
+        return sendJson(res, 404, { ok: false, error: 'Solo el creador del cliente puede cambiar su clave de acceso.' });
       }
 
       const conflict = findPasswordConflict(data, newPassword, clientId);
@@ -1296,25 +1648,53 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         message: `Clave de "${targetClient.name}" actualizada correctamente.`,
-        clients: ws.clients
+        clients: getWorkspaceClients(data, authSession),
+        shareableOperators: getShareableOperatorsList(data, authSession)
       });
     }
 
-    // 1d. Eliminar un Cliente (ADMIN o MERCHANT)
+    // 1d. Eliminar un Cliente propio o Desvincular un Cliente compartido (ADMIN o MERCHANT)
     if (req.method === 'DELETE' && pathname.startsWith('/api/clients/')) {
       const clientId = decodeURIComponent(pathname.replace('/api/clients/', ''));
       const data = loadData();
       const ws = getWorkspace(data, authSession);
-      ws.clients = (ws.clients || []).filter((c) => c.id !== clientId);
-      data.deletedIds = Array.from(new Set([...(data.deletedIds || []), clientId]));
-      saveData(data);
-      return sendJson(res, 200, {
-        ok: true,
-        clients: ws.clients
-      });
+      const isOwn = (ws.clients || []).some((c) => c.id === clientId);
+
+      if (isOwn) {
+        ws.clients = (ws.clients || []).filter((c) => c.id !== clientId);
+        // Limpiar referencias compartidas en otros workspaces sin borrar sus facturas ya emitidas
+        for (const op of getAllOperators(data)) {
+          if (Array.isArray(op.ws.sharedClientIds)) {
+            op.ws.sharedClientIds = op.ws.sharedClientIds.filter((id) => id !== clientId);
+          }
+        }
+        data.deletedIds = Array.from(new Set([...(data.deletedIds || []), clientId]));
+        saveData(data);
+        return sendJson(res, 200, {
+          ok: true,
+          message: 'Cliente eliminado correctamente.',
+          clients: getWorkspaceClients(data, authSession),
+          shareableOperators: getShareableOperatorsList(data, authSession)
+        });
+      }
+
+      // Si era un cliente compartido, solo desvincularlo de este workspace sin eliminarlo del dueño
+      if (Array.isArray(ws.sharedClientIds) && ws.sharedClientIds.includes(clientId)) {
+        ws.sharedClientIds = ws.sharedClientIds.filter((id) => id !== clientId);
+        if (ws !== data) ws.updatedAt = Date.now();
+        saveData(data);
+        return sendJson(res, 200, {
+          ok: true,
+          message: 'Cliente compartido desvinculado de tu lista (sus datos y facturas originales siguen intactos).',
+          clients: getWorkspaceClients(data, authSession),
+          shareableOperators: getShareableOperatorsList(data, authSession)
+        });
+      }
+
+      return sendJson(res, 404, { ok: false, error: 'Cliente no encontrado.' });
     }
 
-    // 2. Guardar configuración de APIs de Binance en el workspace actual
+    // 2. Guardar configuración de APIs de Binance (y % por defecto opcional) en el workspace actual
     if (req.method === 'POST' && pathname === '/api/config') {
       const body = await readJsonBody(req);
       const data = loadData();
@@ -1328,6 +1708,9 @@ const server = http.createServer(async (req, res) => {
       }
       if (typeof body.defaultPayMethod === 'string' && body.defaultPayMethod.trim() !== '') {
         ws.config.defaultPayMethod = body.defaultPayMethod.trim();
+      }
+      if (body.serviceFeePercent !== undefined) {
+        ws.config.serviceFeePercent = normalizeServiceFeePercent(body.serviceFeePercent, ws.config.serviceFeePercent || 0.425);
       }
       ws.config.updatedAt = Date.now();
       if (ws !== data) {
@@ -1345,7 +1728,8 @@ const server = http.createServer(async (req, res) => {
           apiKeyMasked: maskKey(ws.config.apiKey),
           apiKey: ws.config.apiKey,
           secretKey: ws.config.secretKey,
-          defaultPayMethod: ws.config.defaultPayMethod
+          defaultPayMethod: ws.config.defaultPayMethod,
+          serviceFeePercent: normalizeServiceFeePercent(ws.config.serviceFeePercent, 0.425)
         }
       });
     }
@@ -1378,11 +1762,13 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // 4. Iniciar un Ciclo para un banco específico y asignarlo al cliente seleccionado
+    // 4. Iniciar un Ciclo para un banco específico y asignarlo al cliente seleccionado (propio o compartido)
     if (req.method === 'POST' && pathname === '/api/cycle/start') {
       const body = await readJsonBody(req);
       const data = loadData();
       const ws = getWorkspace(data, authSession);
+      const myOpId = getOperatorId(authSession);
+      const myOpName = getOperatorById(data, myOpId)?.name || (authSession.role === 'ADMIN' ? 'Admin Supremo' : authSession.userName);
 
       const syncedNow = await getSyncedTimestamp();
       const offsetMinutes = Number(body.offsetMinutes || 0);
@@ -1391,8 +1777,18 @@ const server = http.createServer(async (req, res) => {
       const payMethod = (body.payMethod || 'Banesco').trim();
       const clientId = String(body.clientId || '').trim();
       const targetVes = Math.max(0, Number(body.targetVes) || 0);
-      const foundClient = (ws.clients || []).find((c) => c.id === clientId);
+      const serviceFeePercent = normalizeServiceFeePercent(
+        body.serviceFeePercent !== undefined ? body.serviceFeePercent : ws.config.serviceFeePercent,
+        0.425
+      );
+      const availableClients = getWorkspaceClients(data, authSession);
+      const foundClient = availableClients.find((c) => c.id === clientId);
       const clientName = foundClient ? foundClient.name : 'General';
+
+      // Recordar preferencia personal de % de servicio del operador
+      ws.config.serviceFeePercent = serviceFeePercent;
+      ws.config.updatedAt = Date.now();
+      if (ws !== data) ws.updatedAt = Date.now();
 
       const datePart = `${new Date(startTime).toLocaleDateString('es-VE', { timeZone: 'America/Caracas' })} ${new Date(startTime).toLocaleTimeString('es-VE', { timeZone: 'America/Caracas', hour: '2-digit', minute: '2-digit' })}`;
       const name = foundClient ? `${foundClient.name} (${datePart})` : `Ciclo ${datePart}`;
@@ -1422,6 +1818,9 @@ const server = http.createServer(async (req, res) => {
         name,
         clientId: foundClient ? foundClient.id : null,
         clientName,
+        operatorId: myOpId,
+        operatorName: myOpName,
+        serviceFeePercent,
         targetVes: targetVes > 0 ? targetVes : null,
         startTime,
         payMethod,
@@ -1434,13 +1833,14 @@ const server = http.createServer(async (req, res) => {
 
       return sendJson(res, 200, {
         ok: true,
-        message: `Ciclo de ${payMethod} iniciado para ${clientName}.`,
+        message: `Ciclo de ${payMethod} iniciado para ${clientName} (Comisión: ${serviceFeePercent}%).`,
         activeCycle: newCycle,
-        activeCycles: ws.activeCycles
+        activeCycles: ws.activeCycles,
+        serviceFeePercent
       });
     }
 
-    // 4b. Editar la cantidad total de Bs. a comprar (targetVes) y/o la hora de inicio (startTime) de un ciclo activo
+    // 4b. Editar la cantidad total de Bs. (targetVes), % comisión y/o hora de inicio (startTime) de un ciclo activo
     if (req.method === 'POST' && pathname === '/api/cycle/update') {
       const body = await readJsonBody(req);
       const data = loadData();
@@ -1462,6 +1862,14 @@ const server = http.createServer(async (req, res) => {
         targetCycle.targetVes = currentTarget + Number(body.addVes);
       }
 
+      // Actualizar % de comisión de servicio si se indicó
+      if (body.serviceFeePercent !== undefined) {
+        const newFee = normalizeServiceFeePercent(body.serviceFeePercent, targetCycle.serviceFeePercent || 0.425);
+        targetCycle.serviceFeePercent = newFee;
+        ws.config.serviceFeePercent = newFee;
+        ws.config.updatedAt = Date.now();
+      }
+
       // Actualizar hora de inicio del ciclo del día de hoy si fue modificada
       if (body.startTime !== undefined && Number(body.startTime) > 0) {
         const newStart = Number(body.startTime);
@@ -1480,7 +1888,7 @@ const server = http.createServer(async (req, res) => {
 
       return sendJson(res, 200, {
         ok: true,
-        message: `Ciclo activo de ${payMethod} actualizado correctamente.`,
+        message: `Ciclo activo de ${payMethod} actualizado correctamente (Comisión: ${normalizeServiceFeePercent(targetCycle.serviceFeePercent, 0.425)}%).`,
         activeCycle: targetCycle,
         activeCycles: ws.activeCycles
       });
@@ -1491,6 +1899,8 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const data = loadData();
       const ws = getWorkspace(data, authSession);
+      const myOpId = getOperatorId(authSession);
+      const myOpName = getOperatorById(data, myOpId)?.name || (authSession.role === 'ADMIN' ? 'Admin Supremo' : authSession.userName);
       const cycleId = String(body.cycleId || '').trim();
 
       const idx = (ws.cycleHistory || []).findIndex((c) => c.id === cycleId);
@@ -1499,7 +1909,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       const foundCycle = ws.cycleHistory[idx];
-      const payMethod = foundCycle.payMethod || 'Banesco';
+      const payMethod = foundCycle.payMethod === 'Banco de Venezuela' ? 'Banco de Venezuela' : 'Banesco';
       if (ws.activeCycles[payMethod]) {
         return sendJson(res, 400, {
           ok: false,
@@ -1530,11 +1940,21 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
+      const preservedFee = normalizeServiceFeePercent(
+        body.serviceFeePercent !== undefined
+          ? body.serviceFeePercent
+          : (foundCycle.serviceFeePercent !== undefined ? foundCycle.serviceFeePercent : (foundCycle.summary && foundCycle.summary.serviceFeePercent)),
+        0.425
+      );
+
       const reopenedCycle = {
         id: foundCycle.id,
         name: updatedName,
         clientId: foundCycle.clientId || null,
         clientName: foundCycle.clientName || 'General',
+        operatorId: foundCycle.operatorId || myOpId,
+        operatorName: foundCycle.operatorName || myOpName,
+        serviceFeePercent: preservedFee,
         targetVes: updatedTargetVes,
         startTime: updatedStartTime,
         payMethod,
@@ -1561,6 +1981,8 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const data = loadData();
       const ws = getWorkspace(data, authSession);
+      const myOpId = getOperatorId(authSession);
+      const myOpName = getOperatorById(data, myOpId)?.name || (authSession.role === 'ADMIN' ? 'Admin Supremo' : authSession.userName);
       const payMethod = (body.payMethod || 'Banesco').trim();
       const targetCycle = ws.activeCycles[payMethod];
 
@@ -1569,10 +1991,19 @@ const server = http.createServer(async (req, res) => {
       }
 
       const endTime = await getSyncedTimestamp();
-      const finishedCycle = {
+      const feePercent = normalizeServiceFeePercent(
+        targetCycle.serviceFeePercent !== undefined ? targetCycle.serviceFeePercent : (body.summary && body.summary.serviceFeePercent),
+        ws.config.serviceFeePercent || 0.425
+      );
+
+      const rawFinishedCycle = {
         ...targetCycle,
+        operatorId: targetCycle.operatorId || myOpId,
+        operatorName: targetCycle.operatorName || myOpName,
+        serviceFeePercent: feePercent,
         endTime,
-        summary: body.summary || {
+        summary: {
+          serviceFeePercent: feePercent,
           orderCount: 0,
           totalVes: 0,
           totalUsdtGross: 0,
@@ -1580,10 +2011,13 @@ const server = http.createServer(async (req, res) => {
           totalCommissionUsdt: 0,
           totalCommissionVes: 0,
           avgRateGross: 0,
-          avgRateNet: 0
+          avgRateNet: 0,
+          ...(body.summary || {})
         },
         orders: Array.isArray(body.orders) ? body.orders : []
       };
+
+      const finishedCycle = recalculateCycleWithFee(rawFinishedCycle, feePercent);
 
       ws.cycleHistory.unshift(finishedCycle);
       ws.activeCycles[payMethod] = null;
@@ -1591,7 +2025,7 @@ const server = http.createServer(async (req, res) => {
 
       return sendJson(res, 200, {
         ok: true,
-        message: `Ciclo de ${payMethod} finalizado y guardado en el historial.`,
+        message: `Ciclo de ${payMethod} finalizado y guardado en el historial (${feePercent}%).`,
         finishedCycle,
         activeCycles: ws.activeCycles,
         cycleHistory: ws.cycleHistory
@@ -1627,22 +2061,57 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // 7b. Editar VES Pagados de un ciclo guardado en el historial y recalcular todos sus montos
+    // 7b. Editar VES Pagados y/o % de comisión de servicio de un ciclo guardado en el historial y recalcular todos sus montos
     if (req.method === 'POST' && pathname === '/api/cycle/history-update') {
       const body = await readJsonBody(req);
       const cycleId = String(body.cycleId || '').trim();
-      const newTotalVes = Number(body.totalVes);
+      const hasVesUpdate = body.totalVes !== undefined && body.totalVes !== null && body.totalVes !== '';
+      const hasFeeUpdate = body.serviceFeePercent !== undefined && body.serviceFeePercent !== null && body.serviceFeePercent !== '';
+      const newTotalVes = hasVesUpdate ? Number(body.totalVes) : null;
 
-      if (!cycleId || !Number.isFinite(newTotalVes) || newTotalVes <= 0) {
+      if (!cycleId) {
+        return sendJson(res, 400, { ok: false, error: 'Falta el ID del ciclo a actualizar.' });
+      }
+      if (!hasVesUpdate && !hasFeeUpdate) {
+        return sendJson(res, 400, { ok: false, error: 'Debes indicar un nuevo monto en Bs. o un nuevo porcentaje de comisión.' });
+      }
+      if (hasVesUpdate && (!Number.isFinite(newTotalVes) || newTotalVes <= 0)) {
         return sendJson(res, 400, { ok: false, error: 'Ingresa un monto válido en Bs. mayor a 0.' });
       }
 
       const data = loadData();
       const ws = getWorkspace(data, authSession);
-      const targetCycle = (ws.cycleHistory || []).find((c) => c.id === cycleId);
+      const targetIdx = (ws.cycleHistory || []).findIndex((c) => c.id === cycleId);
 
-      if (!targetCycle) {
+      if (targetIdx === -1) {
         return sendJson(res, 404, { ok: false, error: 'Ciclo no encontrado en el historial.' });
+      }
+
+      let targetCycle = ws.cycleHistory[targetIdx];
+      const currentFeePercent = normalizeServiceFeePercent(
+        targetCycle.serviceFeePercent !== undefined
+          ? targetCycle.serviceFeePercent
+          : (targetCycle.summary && targetCycle.summary.serviceFeePercent),
+        0.425
+      );
+      const targetFeePercent = hasFeeUpdate
+        ? normalizeServiceFeePercent(body.serviceFeePercent, currentFeePercent)
+        : currentFeePercent;
+      const targetFeeRate = targetFeePercent / 100;
+
+      // Caso A: Solo se cambió el porcentaje de comisión de servicio (0.425%, 0.325% o 0.2%)
+      if (!hasVesUpdate && hasFeeUpdate) {
+        const recalculated = recalculateCycleWithFee(targetCycle, targetFeePercent);
+        recalculated.updatedAt = Date.now();
+        ws.cycleHistory[targetIdx] = recalculated;
+        saveData(data);
+
+        return sendJson(res, 200, {
+          ok: true,
+          message: `Comisión de servicio actualizada a ${targetFeePercent}% y factura recalculada correctamente.`,
+          updatedCycle: recalculated,
+          cycleHistory: ws.cycleHistory
+        });
       }
 
       const prevSummary = targetCycle.summary || {};
@@ -1656,7 +2125,7 @@ const server = http.createServer(async (req, res) => {
           const comm = Number(o.commissionUsdt || 0) * restoreRatio;
           const net = Math.max(0, amt - comm);
           const uPrice = Number(o.unitPrice || prevSummary.avgRateGross || 0);
-          const myComm = net * 0.00425;
+          const myComm = net * targetFeeRate;
           return {
             ...o,
             totalVes: Number(o.originalTotalVes),
@@ -1697,7 +2166,7 @@ const server = http.createServer(async (req, res) => {
             if (o && o.orderNumber) byNo.set(String(o.orderNumber), o);
           }
           for (const raw of rawList) {
-            const norm = normalizeOrder(raw);
+            const norm = normalizeOrder(raw, targetFeePercent);
             if (!norm.payMethodName || norm.payMethodName === 'No especificado') {
               const cachedMethod = data.orderPayMethodCache && data.orderPayMethodCache[norm.orderNumber];
               if (cachedMethod) norm.payMethodName = cachedMethod;
@@ -1716,12 +2185,13 @@ const server = http.createServer(async (req, res) => {
       let built = buildOrderSummary(candidateOrders, {
         startTime: targetCycle.startTime,
         endTime: Math.max(Number(targetCycle.endTime || 0), Number(targetCycle.startTime || 0) + 4 * 60 * 60 * 1000),
-        payMethodFilter: targetCycle.payMethod || 'Banesco',
+        payMethodFilter: targetCycle.isMerged ? 'ALL' : (targetCycle.payMethod || 'Banesco'),
         assetFilter: 'USDT',
         fiatFilter: 'VES',
         includePaidPending: true,
         preExistingCompletedIds: targetCycle.preExistingCompletedIds || [],
-        targetVes: newTotalVes
+        targetVes: newTotalVes,
+        serviceFeePercent: targetFeePercent
       });
 
       // Si las órdenes candidato eran las ya guardadas en el ciclo pero tenían marcas de tiempo fuera de ventana,
@@ -1735,7 +2205,8 @@ const server = http.createServer(async (req, res) => {
           fiatFilter: 'VES',
           includePaidPending: true,
           preExistingCompletedIds: [],
-          targetVes: newTotalVes
+          targetVes: newTotalVes,
+          serviceFeePercent: targetFeePercent
         });
       }
 
@@ -1764,7 +2235,7 @@ const server = http.createServer(async (req, res) => {
             const scaledAmt = uPrice > 0 ? scaledVes / uPrice : Number(o.amountUsdt || 0) * scale;
             const scaledComm = Number(o.commissionUsdt || 0) * scale;
             const scaledNet = Math.max(0, scaledAmt - scaledComm);
-            const scaledMyComm = scaledNet * 0.00425;
+            const scaledMyComm = scaledNet * targetFeeRate;
             return {
               ...o,
               totalVes: scaledVes,
@@ -1786,7 +2257,7 @@ const server = http.createServer(async (req, res) => {
         const totalCommissionVes = totalCommissionUsdt * avgRateGross;
         const totalUsdtNet = Math.max(0, totalUsdtGross - totalCommissionUsdt);
         const avgRateNet = totalUsdtNet > 0 ? newTotalVes / totalUsdtNet : 0;
-        const totalMyCommissionUsdt = totalUsdtNet * 0.00425;
+        const totalMyCommissionUsdt = totalUsdtNet * targetFeeRate;
         const totalMyCommissionVes = totalMyCommissionUsdt * avgRateGross;
         const totalClientFeeUsdt = totalMyCommissionUsdt;
         const totalClientFeeVes = totalMyCommissionVes;
@@ -1796,6 +2267,7 @@ const server = http.createServer(async (req, res) => {
         finalSummary = {
           ...prevSummary,
           ...finalSummary,
+          serviceFeePercent: targetFeePercent,
           orderCount: finalOrders.length,
           completedCount: finalOrders.filter((o) => o.isCompleted).length,
           paidPendingCount: finalOrders.filter((o) => !o.isCompleted).length,
@@ -1817,53 +2289,446 @@ const server = http.createServer(async (req, res) => {
         };
       }
 
+      targetCycle.serviceFeePercent = targetFeePercent;
       targetCycle.targetVes = newTotalVes;
-      targetCycle.summary = finalSummary;
+      targetCycle.summary = { ...finalSummary, serviceFeePercent: targetFeePercent };
       targetCycle.orders = finalOrders;
       targetCycle.updatedAt = Date.now();
+      ws.cycleHistory[targetIdx] = targetCycle;
 
       saveData(data);
 
       return sendJson(res, 200, {
         ok: true,
-        message: `VES Pagados actualizado a Bs. ${newTotalVes.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} y ciclo recalculado correctamente.`,
+        message: `VES Pagados actualizado a Bs. ${newTotalVes.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${targetFeePercent}%) y ciclo recalculado correctamente.`,
         updatedCycle: targetCycle,
         cycleHistory: ws.cycleHistory
       });
     }
 
-    // 8. Sincronizar todos los ciclos activos al mismo tiempo (Banesco y Banco de Venezuela)
-    if (req.method === 'GET' && pathname === '/api/cycles/sync') {
+    // 7c. Fusionar dos facturas / ciclos finalizados en uno solo
+    if (req.method === 'POST' && pathname === '/api/cycle/merge') {
+      const body = await readJsonBody(req);
+      const cycleId1 = String(body.cycleId1 || '').trim();
+      const cycleId2 = String(body.cycleId2 || '').trim();
+      const keepOriginals = Boolean(body.keepOriginals);
+
+      if (!cycleId1 || !cycleId2) {
+        return sendJson(res, 400, { ok: false, error: 'Debes seleccionar dos facturas distintas para fusionar.' });
+      }
+      if (cycleId1 === cycleId2) {
+        return sendJson(res, 400, { ok: false, error: 'No puedes fusionar una factura consigo misma. Elige dos facturas diferentes.' });
+      }
+
       const data = loadData();
       const ws = getWorkspace(data, authSession);
-      const { apiKey, secretKey } = ws.config;
+      const myOpId = getOperatorId(authSession);
+      const myOpName = getOperatorById(data, myOpId)?.name || (authSession.role === 'ADMIN' ? 'Admin Supremo' : authSession.userName);
+
+      const idx1 = (ws.cycleHistory || []).findIndex((c) => c.id === cycleId1);
+      const idx2 = (ws.cycleHistory || []).findIndex((c) => c.id === cycleId2);
+
+      if (idx1 === -1 || idx2 === -1) {
+        return sendJson(res, 404, { ok: false, error: 'Una o ambas facturas seleccionadas no se encontraron en tu historial.' });
+      }
+
+      const c1 = ws.cycleHistory[idx1];
+      const c2 = ws.cycleHistory[idx2];
+      const s1 = c1.summary || {};
+      const s2 = c2.summary || {};
+
+      const defaultFee = normalizeServiceFeePercent(
+        c1.serviceFeePercent !== undefined ? c1.serviceFeePercent : s1.serviceFeePercent,
+        0.425
+      );
+      const feePercent = normalizeServiceFeePercent(
+        body.serviceFeePercent !== undefined ? body.serviceFeePercent : defaultFee,
+        defaultFee
+      );
+      const feeRate = feePercent / 100;
+
+      // Combinar órdenes (fusionando órdenes prorrateadas si comparten mismo orderNumber por recorte)
+      const combinedOrders = [];
+      const orderByNo = new Map();
+      for (const rawOrder of [...(Array.isArray(c1.orders) ? c1.orders : []), ...(Array.isArray(c2.orders) ? c2.orders : [])]) {
+        if (!rawOrder) continue;
+        const orderNo = String(rawOrder.orderNumber || '');
+        const prev = orderNo ? orderByNo.get(orderNo) : null;
+        if (prev && (prev.isCappedToTarget || rawOrder.isCappedToTarget)) {
+          const sumVes = Number(prev.totalVes || 0) + Number(rawOrder.totalVes || 0);
+          const sumAmt = Number(prev.amountUsdt || 0) + Number(rawOrder.amountUsdt || 0);
+          const sumComm = Number(prev.commissionUsdt || 0) + Number(rawOrder.commissionUsdt || 0);
+          const sumCommVes = Number(prev.commissionVes || 0) + Number(rawOrder.commissionVes || 0);
+          const sumNet = Math.max(0, sumAmt - sumComm);
+          const origVes = Number(prev.originalTotalVes || rawOrder.originalTotalVes || 0);
+          const stillCapped = origVes > 0 && sumVes < origVes - 0.01;
+          prev.totalVes = sumVes;
+          prev.amountUsdt = sumAmt;
+          prev.commissionUsdt = sumComm;
+          prev.commissionVes = sumCommVes;
+          prev.netUsdt = sumNet;
+          prev.isCappedToTarget = stillCapped;
+          if (!stillCapped) delete prev.originalTotalVes;
+        } else {
+          const copy = { ...rawOrder };
+          combinedOrders.push(copy);
+          if (orderNo && !prev) {
+            orderByNo.set(orderNo, copy);
+          }
+        }
+      }
+
+      const mergedOrders = combinedOrders
+        .map((o) => {
+          const amt = Number(o.amountUsdt || 0);
+          const comm = Number(o.commissionUsdt || 0);
+          const net = Math.max(0, amt - comm);
+          const uPrice = Number(o.unitPrice || 0);
+          const myComm = net * feeRate;
+          return {
+            ...o,
+            netUsdt: net,
+            clientFeeUsdt: myComm,
+            clientFeeVes: myComm * uPrice,
+            myCommissionUsdt: myComm,
+            myCommissionVes: myComm * uPrice,
+            clientUsdt: Math.max(0, net - myComm)
+          };
+        })
+        .sort((a, b) => Number(b.createTime || 0) - Number(a.createTime || 0));
+
+      // Sumar totales exactos de ambas facturas
+      const totalVes = Number(s1.totalVes || 0) + Number(s2.totalVes || 0);
+      const totalUsdtGross = Number(s1.totalUsdtGross || 0) + Number(s2.totalUsdtGross || 0);
+      const totalCommissionUsdt = Number(s1.totalCommissionUsdt || 0) + Number(s2.totalCommissionUsdt || 0);
+      const totalCommissionVes = Number(s1.totalCommissionVes || 0) + Number(s2.totalCommissionVes || 0);
+      const totalUsdtNet = totalUsdtGross > 0
+        ? Math.max(0, totalUsdtGross - totalCommissionUsdt)
+        : (Number(s1.totalUsdtNet || 0) + Number(s2.totalUsdtNet || 0));
+
+      const avgRateGross = totalUsdtGross > 0 ? totalVes / totalUsdtGross : 0;
+      const avgRateNet = totalUsdtNet > 0 ? totalVes / totalUsdtNet : 0;
+      const totalMyCommissionUsdt = totalUsdtNet * feeRate;
+      const totalMyCommissionVes = totalMyCommissionUsdt * avgRateGross;
+      const totalClientFeeUsdt = totalMyCommissionUsdt;
+      const totalClientFeeVes = totalMyCommissionVes;
+      const totalClientUsdt = Math.max(0, totalUsdtNet - totalMyCommissionUsdt);
+      const avgRateClient = totalClientUsdt > 0 ? totalVes / totalClientUsdt : 0;
+
+      const orderCount = mergedOrders.length > 0
+        ? mergedOrders.length
+        : (Number(s1.orderCount || 0) + Number(s2.orderCount || 0));
+      const completedCount = mergedOrders.length > 0
+        ? mergedOrders.filter((o) => o.isCompleted).length
+        : (Number(s1.completedCount || 0) + Number(s2.completedCount || 0));
+      const paidPendingCount = mergedOrders.length > 0
+        ? mergedOrders.filter((o) => !o.isCompleted).length
+        : (Number(s1.paidPendingCount || 0) + Number(s2.paidPendingCount || 0));
+
+      const startTime = Math.min(
+        Number(c1.startTime || c1.createdAt || Date.now()),
+        Number(c2.startTime || c2.createdAt || Date.now())
+      );
+      const endTime = Math.max(
+        Number(c1.endTime || c1.startTime || Date.now()),
+        Number(c2.endTime || c2.startTime || Date.now())
+      );
+
+      // Método de pago combinado limpio
+      const bank1 = String(c1.payMethod || 'Banesco').trim();
+      const bank2 = String(c2.payMethod || 'Banesco').trim();
+      let mergedPayMethod = bank1;
+      if (bank1.toLowerCase() !== bank2.toLowerCase()) {
+        const shortName = (b) => (b === 'Banco de Venezuela' ? 'BDV' : b);
+        const parts = Array.from(new Set(
+          `${shortName(bank1)} + ${shortName(bank2)}`
+            .split('+')
+            .map((p) => p.trim())
+            .filter(Boolean)
+        ));
+        mergedPayMethod = parts.join(' + ');
+      }
+
+      // Cliente combinado
+      const cName1 = String(c1.clientName || 'General').trim();
+      const cName2 = String(c2.clientName || 'General').trim();
+      const sameClient = (c1.clientId && c2.clientId && c1.clientId === c2.clientId) ||
+        cName1.toLowerCase() === cName2.toLowerCase();
+      const mergedClientName = sameClient ? cName1 : `${cName1} + ${cName2}`;
+      const mergedClientId = sameClient ? (c1.clientId || c2.clientId || null) : (c1.clientId || c2.clientId || null);
+
+      const datePart = `${new Date(startTime).toLocaleDateString('es-VE', { timeZone: 'America/Caracas' })} ${new Date(startTime).toLocaleTimeString('es-VE', { timeZone: 'America/Caracas', hour: '2-digit', minute: '2-digit' })}`;
+      const mergedName = mergedClientName && mergedClientName !== 'General'
+        ? `${mergedClientName} (Fusión ${datePart})`
+        : `Fusión ${datePart}`;
+
+      const nowMs = Date.now();
+      const mergedCycle = {
+        id: `ciclo_fusion_${nowMs}`,
+        name: mergedName,
+        customName: true,
+        isMerged: true,
+        mergedFrom: [c1.id, c2.id],
+        clientId: mergedClientId,
+        clientName: mergedClientName,
+        operatorId: c1.operatorId || myOpId,
+        operatorName: c1.operatorName || myOpName,
+        serviceFeePercent: feePercent,
+        targetVes: totalVes > 0 ? totalVes : null,
+        startTime,
+        endTime,
+        payMethod: mergedPayMethod,
+        preExistingCompletedIds: [],
+        createdAt: nowMs,
+        updatedAt: nowMs,
+        summary: {
+          serviceFeePercent: feePercent,
+          orderCount,
+          completedCount,
+          paidPendingCount,
+          totalCompletedAllMethods: orderCount,
+          totalVes,
+          totalUsdtGross,
+          totalUsdtNet,
+          totalCommissionUsdt,
+          totalCommissionVes,
+          totalClientFeeUsdt,
+          totalClientFeeVes,
+          totalMyCommissionUsdt,
+          totalMyCommissionVes,
+          totalClientUsdt,
+          avgRateGross,
+          avgRateNet,
+          avgRateClient,
+          targetVes: totalVes > 0 ? totalVes : null,
+          remainingVes: 0,
+          payMethodFilter: mergedPayMethod,
+          startTime,
+          endTime
+        },
+        orders: mergedOrders
+      };
+
+      if (!keepOriginals) {
+        const insertAt = Math.min(idx1, idx2);
+        ws.cycleHistory = ws.cycleHistory.filter((c) => c.id !== c1.id && c.id !== c2.id);
+        ws.cycleHistory.splice(Math.min(insertAt, ws.cycleHistory.length), 0, mergedCycle);
+        data.deletedIds = Array.from(new Set([...(data.deletedIds || []), c1.id, c2.id]));
+      } else {
+        ws.cycleHistory.unshift(mergedCycle);
+      }
+
+      saveData(data);
+
+      return sendJson(res, 200, {
+        ok: true,
+        message: `Facturas fusionadas correctamente en "${mergedName}" (Bs. ${totalVes.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} • Comisión ${feePercent}%).`,
+        mergedCycle,
+        cycleHistory: ws.cycleHistory
+      });
+    }
+
+    // 8. Sincronizar todos los ciclos activos al mismo tiempo (Banesco y Banco de Venezuela; y multi-comerciante independiente para CLIENT)
+    if (req.method === 'GET' && pathname === '/api/cycles/sync') {
+      const data = loadData();
       const includePaidPending = parsedUrl.searchParams.get('includePaidPending') !== 'false';
       const syncedNow = await getSyncedTimestamp();
-
-      const activeEntries = Object.entries(ws.activeCycles || {}).filter(([, c]) => {
-        if (!c) return false;
-        return cycleBelongsToClient(c, authSession);
-      });
-
       const isOperator = authSession.role === 'ADMIN' || authSession.role === 'MERCHANT';
-      const fundingBalance = isOperator ? await fetchFundingUsdtBalance(apiKey, secretKey) : null;
-      const activeCyclesPayload = isOperator
-        ? ws.activeCycles
-        : {
-            'Banesco': cycleBelongsToClient(ws.activeCycles['Banesco'], authSession) ? ws.activeCycles['Banesco'] : null,
-            'Banco de Venezuela': cycleBelongsToClient(ws.activeCycles['Banco de Venezuela'], authSession) ? ws.activeCycles['Banco de Venezuela'] : null
-          };
-      const cycleHistoryPayload = isOperator
-        ? ws.cycleHistory
-        : (ws.cycleHistory || []).filter((c) => cycleBelongsToClient(c, authSession));
+
+      // MODO CLIENTE: Sincronizar de forma independiente TODOS los ciclos activos de este cliente en TODOS los comerciantes/admin
+      if (!isOperator) {
+        const allOps = getAllOperators(data);
+        let dataChanged = false;
+        const autoCompletedCycles = [];
+        const syncedDataByKey = {};
+
+        for (const op of allOps) {
+          const opEntries = [];
+          for (const bankKey of ['Banesco', 'Banco de Venezuela']) {
+            const ac = op.ws.activeCycles && op.ws.activeCycles[bankKey];
+            if (ac && cycleBelongsToClient(ac, authSession, op.merchantId)) {
+              opEntries.push([bankKey, ac]);
+            }
+          }
+          if (opEntries.length === 0) continue;
+
+          const opApiKey = op.ws.config && op.ws.config.apiKey;
+          const opSecretKey = op.ws.config && op.ws.config.secretKey;
+
+          let minFetchStart = syncedNow;
+          for (const [, cycle] of opEntries) {
+            const hasPre = Array.isArray(cycle.preExistingCompletedIds) && cycle.preExistingCompletedIds.length > 0;
+            const cStart = hasPre ? cycle.startTime - 45 * 60 * 1000 : cycle.startTime;
+            if (cStart < minFetchStart) minFetchStart = cStart;
+          }
+
+          let normalizedOrders = [];
+          let opSyncError = null;
+
+          if (opApiKey && opSecretKey) {
+            try {
+              const rawOrders = await fetchC2CBuyOrders({
+                startTime: minFetchStart,
+                endTime: syncedNow,
+                apiKey: opApiKey,
+                secretKey: opSecretKey
+              });
+
+              for (const raw of rawOrders) {
+                const norm = normalizeOrder(raw);
+                if (
+                  (norm.isCompleted || norm.isBuyerPayed) &&
+                  norm.createTime >= minFetchStart &&
+                  norm.createTime <= syncedNow + 120000 &&
+                  (!raw.payMethodName || String(raw.payMethodName).trim() === '')
+                ) {
+                  const resolvedMethod = await fetchOrderPayMethodDetail(norm.orderNumber, opApiKey, opSecretKey, data.orderPayMethodCache);
+                  if (resolvedMethod) {
+                    norm.payMethodName = resolvedMethod;
+                    dataChanged = true;
+                  }
+                }
+                normalizedOrders.push(norm);
+              }
+            } catch (err) {
+              opSyncError = err.message || 'Error consultando Binance del comerciante';
+            }
+          } else {
+            opSyncError = 'API de Binance no configurada por el comerciante';
+          }
+
+          for (const [bankKey, cycle] of opEntries) {
+            const cycleFee = normalizeServiceFeePercent(
+              cycle.serviceFeePercent,
+              op.ws.config && op.ws.config.serviceFeePercent
+            );
+            const built = buildOrderSummary(normalizedOrders, {
+              startTime: cycle.startTime,
+              endTime: syncedNow,
+              payMethodFilter: cycle.payMethod || bankKey,
+              assetFilter: 'USDT',
+              fiatFilter: 'VES',
+              includePaidPending,
+              preExistingCompletedIds: cycle.preExistingCompletedIds || [],
+              targetVes: cycle.targetVes || null,
+              serviceFeePercent: cycleFee
+            });
+
+            const entryKey = `${op.id}::${bankKey}`;
+            syncedDataByKey[entryKey] = {
+              built,
+              syncError: opSyncError
+            };
+
+            const targetVesNum = Number(cycle.targetVes || 0);
+            if (
+              !opSyncError &&
+              targetVesNum > 0 &&
+              built.summary.totalVes >= targetVesNum - 0.01 &&
+              built.summary.paidPendingCount === 0 &&
+              built.summary.orderCount > 0
+            ) {
+              const finishedCycle = {
+                ...cycle,
+                operatorId: cycle.operatorId || op.id,
+                operatorName: cycle.operatorName || op.name,
+                serviceFeePercent: cycleFee,
+                endTime: syncedNow,
+                autoCompleted: true,
+                summary: built.summary,
+                orders: built.orders
+              };
+              op.ws.cycleHistory.unshift(finishedCycle);
+              op.ws.activeCycles[bankKey] = null;
+              autoCompletedCycles.push(finishedCycle);
+              dataChanged = true;
+            }
+          }
+        }
+
+        if (dataChanged) {
+          saveData(data);
+        }
+
+        // Construir respuesta final de cliente con TODOS los ciclos activos independientes y todo su historial
+        const clientActiveCyclesList = [];
+        const finalActiveCycles = { 'Banesco': null, 'Banco de Venezuela': null };
+        const finalCyclesData = {};
+        const finalHistory = [];
+
+        for (const op of allOps) {
+          for (const bankKey of ['Banesco', 'Banco de Venezuela']) {
+            const ac = op.ws.activeCycles && op.ws.activeCycles[bankKey];
+            if (ac && cycleBelongsToClient(ac, authSession, op.merchantId)) {
+              const entryKey = `${op.id}::${bankKey}`;
+              const cycleFee = normalizeServiceFeePercent(
+                ac.serviceFeePercent,
+                op.ws.config && op.ws.config.serviceFeePercent
+              );
+              const enrichedCycle = {
+                ...ac,
+                operatorId: op.id,
+                operatorName: op.name,
+                serviceFeePercent: cycleFee
+              };
+              const entrySync = syncedDataByKey[entryKey] || { built: null, syncError: null };
+              clientActiveCyclesList.push({
+                key: entryKey,
+                operatorId: op.id,
+                operatorName: op.name,
+                bank: bankKey,
+                cycle: enrichedCycle,
+                data: entrySync.built,
+                syncError: entrySync.syncError || null
+              });
+              if (!finalActiveCycles[bankKey]) {
+                finalActiveCycles[bankKey] = enrichedCycle;
+                finalCyclesData[bankKey] = entrySync.built;
+              }
+            }
+          }
+
+          for (const hc of op.ws.cycleHistory || []) {
+            if (cycleBelongsToClient(hc, authSession, op.merchantId)) {
+              finalHistory.push({
+                ...hc,
+                operatorId: hc.operatorId || op.id,
+                operatorName: hc.operatorName || op.name
+              });
+            }
+          }
+        }
+
+        finalHistory.sort((a, b) => Number(b.endTime || b.startTime || 0) - Number(a.endTime || a.startTime || 0));
+
+        return sendJson(res, 200, {
+          ok: true,
+          pingMs: lastBinancePingMs,
+          fundingBalance: null,
+          activeCycles: finalActiveCycles,
+          clientActiveCyclesList,
+          cycleHistory: finalHistory,
+          autoCompletedCycles,
+          cyclesData: finalCyclesData
+        });
+      }
+
+      // MODO OPERADOR (ADMIN / MERCHANT)
+      const ws = getWorkspace(data, authSession);
+      const myOpId = getOperatorId(authSession);
+      const myOpName = getOperatorById(data, myOpId)?.name || (authSession.role === 'ADMIN' ? 'Admin Supremo' : authSession.userName);
+      const { apiKey, secretKey } = ws.config;
+
+      const activeEntries = Object.entries(ws.activeCycles || {}).filter(([, c]) => Boolean(c));
+      const fundingBalance = await fetchFundingUsdtBalance(apiKey, secretKey);
 
       if (activeEntries.length === 0) {
         return sendJson(res, 200, {
           ok: true,
           pingMs: lastBinancePingMs,
           fundingBalance,
-          activeCycles: activeCyclesPayload,
-          cycleHistory: cycleHistoryPayload,
+          activeCycles: ws.activeCycles,
+          cycleHistory: ws.cycleHistory,
           cyclesData: {}
         });
       }
@@ -1889,7 +2754,7 @@ const server = http.createServer(async (req, res) => {
       const normalizedOrders = [];
 
       for (const raw of rawOrders) {
-        const norm = normalizeOrder(raw);
+        const norm = normalizeOrder(raw, ws.config.serviceFeePercent || 0.425);
         if (
           (norm.isCompleted || norm.isBuyerPayed) &&
           norm.createTime >= minFetchStart &&
@@ -1909,6 +2774,10 @@ const server = http.createServer(async (req, res) => {
       const autoCompletedCycles = [];
 
       for (const [bankKey, cycle] of activeEntries) {
+        const cycleFee = normalizeServiceFeePercent(
+          cycle.serviceFeePercent,
+          ws.config.serviceFeePercent || 0.425
+        );
         const built = buildOrderSummary(normalizedOrders, {
           startTime: cycle.startTime,
           endTime: syncedNow,
@@ -1917,7 +2786,8 @@ const server = http.createServer(async (req, res) => {
           fiatFilter: 'VES',
           includePaidPending,
           preExistingCompletedIds: cycle.preExistingCompletedIds || [],
-          targetVes: cycle.targetVes || null
+          targetVes: cycle.targetVes || null,
+          serviceFeePercent: cycleFee
         });
         cyclesData[bankKey] = built;
 
@@ -1932,6 +2802,9 @@ const server = http.createServer(async (req, res) => {
         ) {
           const finishedCycle = {
             ...cycle,
+            operatorId: cycle.operatorId || myOpId,
+            operatorName: cycle.operatorName || myOpName,
+            serviceFeePercent: cycleFee,
             endTime: syncedNow,
             autoCompleted: true,
             summary: built.summary,
@@ -1948,22 +2821,12 @@ const server = http.createServer(async (req, res) => {
         saveData(data);
       }
 
-      const finalActiveCyclesPayload = isOperator
-        ? ws.activeCycles
-        : {
-            'Banesco': cycleBelongsToClient(ws.activeCycles['Banesco'], authSession) ? ws.activeCycles['Banesco'] : null,
-            'Banco de Venezuela': cycleBelongsToClient(ws.activeCycles['Banco de Venezuela'], authSession) ? ws.activeCycles['Banco de Venezuela'] : null
-          };
-      const finalCycleHistoryPayload = isOperator
-        ? ws.cycleHistory
-        : (ws.cycleHistory || []).filter((c) => cycleBelongsToClient(c, authSession));
-
       return sendJson(res, 200, {
         ok: true,
         pingMs: lastBinancePingMs,
         fundingBalance,
-        activeCycles: finalActiveCyclesPayload,
-        cycleHistory: finalCycleHistoryPayload,
+        activeCycles: ws.activeCycles,
+        cycleHistory: ws.cycleHistory,
         autoCompletedCycles,
         cyclesData
       });
@@ -1974,6 +2837,7 @@ const server = http.createServer(async (req, res) => {
       const data = loadData();
       const ws = getWorkspace(data, authSession);
       const { apiKey, secretKey } = ws.config;
+      const defaultFee = normalizeServiceFeePercent(ws.config.serviceFeePercent, 0.425);
 
       const syncedNow = await getSyncedTimestamp();
       const startTime = Number(parsedUrl.searchParams.get('startTime') || (syncedNow - 24 * 60 * 60 * 1000));
@@ -1993,7 +2857,7 @@ const server = http.createServer(async (req, res) => {
       const normalizedOrders = [];
 
       for (const raw of rawOrders) {
-        const norm = normalizeOrder(raw);
+        const norm = normalizeOrder(raw, defaultFee);
         if (
           (norm.isCompleted || norm.isBuyerPayed) &&
           norm.createTime >= startTime &&
@@ -2020,7 +2884,8 @@ const server = http.createServer(async (req, res) => {
         assetFilter: 'USDT',
         fiatFilter: fiat,
         includePaidPending,
-        preExistingCompletedIds: []
+        preExistingCompletedIds: [],
+        serviceFeePercent: defaultFee
       });
 
       return sendJson(res, 200, {

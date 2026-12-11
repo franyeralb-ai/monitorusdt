@@ -20,17 +20,21 @@
 2. **Portada de Inicio Dual (Comerciantes y Clientes):**
    - Presentación integral en [public/index.html](file:///c:/Users/Franyer%20Alb/Desktop/Contaduria%20Clientes%20P2P/public/index.html) dirigida tanto a **Comerciantes P2P** como a **Clientes**, con acceso directo con clave y botón `🛡️ Registrarme como Comerciante`.
 
-3. **Fórmula Contable Vigente (El Cliente Cubre la Comisión de Binance):**
+3. **Fórmula Contable Vigente (El Cliente Cubre la Comisión de Binance y % Seleccionable):**
    - **USDT Brutos Comprados (`totalUsdtGross`):** Suma total de los USDT comprados en las órdenes P2P del ciclo.
    - **USDT Netos Comprados (`totalUsdtNet`):** `totalUsdtGross - totalCommissionUsdt` (descontando la comisión de Binance, que cubre el cliente).
-   - **Comisión x Servicio Íntegra para el Operador (`0.425%`):** Se calcula el `0.425%` sobre los USDT Netos Comprados (`totalMyCommissionUsdt = totalUsdtNet * 0.00425`), quedando 100% libre para el operador sin descontarle la comisión de Binance.
-   - **Enviar al Cliente (`totalClientUsdt`):** `totalUsdtNet - totalMyCommissionUsdt` (el cliente cubre tanto la comisión de Binance como la comisión de servicio del `0.425%`).
+   - **Comisión x Servicio Íntegra para el Operador (`0.425%`, `0.325%` o `0.2%` seleccionable):** Se calcula el porcentaje elegido sobre los USDT Netos Comprados (`totalMyCommissionUsdt = totalUsdtNet * (serviceFeePercent / 100)`), quedando 100% libre para el operador. Puede elegirse al iniciar el ciclo, editarse en vivo durante el ciclo y modificarse incluso en facturas ya finalizadas (`POST /api/cycle/history-update`).
+   - **Enviar al Cliente (`totalClientUsdt`):** `totalUsdtNet - totalMyCommissionUsdt`.
 
-4. **Ciclos por Monto Meta en Bs. (`targetVes`) y Cierre Automático:**
+4. **Fusión de Facturas y Clientes Compartidos Multi-Comerciante:**
+   - **🔀 Fusión de 2 Facturas (`POST /api/cycle/merge`):** Los operadores pueden fusionar dos facturas finalizadas del historial en una sola factura unificada (eligiendo el `%` de comisión y si conservar o reemplazar las originales).
+   - **🤝 Clientes Compartidos (`POST /api/clients/share` y `POST /api/clients/link`):** Varios comerciantes pueden compartir un mismo cliente (compartiéndolo desde el dueño o vinculándolo con su clave de acceso). Cada comerciante mantiene sus APIs y ciclos aislados, pero cuando dos o más comerciantes le suben Bs. al mismo cliente simultáneamente, el cliente lleva el control independiente de cada ciclo (por comerciante y banco) en tiempo real.
+
+5. **Ciclos por Monto Meta en Bs. (`targetVes`) y Cierre Automático:**
    - Al iniciar un ciclo para un cliente se puede indicar el **Monto de Bs. a Comprar (`Cantidad total`)**.
    - El sistema pagina de **50 en 50 órdenes (hasta 50 páginas = 2.500 órdenes)** en la API oficial de Binance (`/sapi/v1/c2c/orderMatch/listUserOrderHistory`), contabiliza cronológicamente desde `startTime` hasta cubrir exactamente el `100%` de `targetVes` (prorrateando la última orden si se pasa del monto) y **finaliza y guarda automáticamente el ciclo** mostrando `✅ CICLO DE COMPRA COMPLETADO`.
 
-5. **Reportes y Facturación:**
+6. **Reportes y Facturación:**
    - **📊 Excel (`.xls`):** Reporte contable detallado orden por orden.
    - **🧾 Factura Estilo Fiscal (`.png` de alta resolución):** Genera y descarga al instante el comprobante fiscal con el logo oficial de **MONITOR USDT**, N° de Control Fiscal, Cliente, Banco (`BANESCO` / `BANCO DE VENEZUELA`), Fecha/Hora de Inicio y Cierre, y los 5 recuadros KPI.
 

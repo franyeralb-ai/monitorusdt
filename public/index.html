@@ -286,8 +286,8 @@
         <button class="btn-icon" id="btnCloseClientsPanel" title="Cerrar panel">✕</button>
       </div>
 
-      <form id="createClientForm" class="api-form" style="margin-bottom: 18px;">
-        <div class="form-row align-end">
+      <form id="createClientForm" class="api-form" style="margin-bottom: 14px;">
+        <div class="form-row align-end" style="margin-bottom: 0;">
           <div class="form-group flex-1">
             <label for="inputClientName">Nombre del Cliente</label>
             <input type="text" id="inputClientName" placeholder="Ej: Charles" autocomplete="off" required />
@@ -304,19 +304,47 @@
         </div>
       </form>
 
+      <!-- Vincular un cliente ya creado por otro comerciante para compartirlo -->
+      <form id="linkSharedClientForm" class="shared-link-box" style="margin-bottom: 18px;">
+        <div class="form-row align-end" style="margin-bottom: 0;">
+          <div class="form-group flex-1">
+            <label for="inputLinkClientPassword">🤝 Vincular Cliente Existente (Compartido con otro Comerciante)</label>
+            <input type="text" id="inputLinkClientPassword" placeholder="Ingresa la clave de acceso del cliente existente para compartirlo..." autocomplete="off" required />
+          </div>
+          <button type="submit" class="btn btn-secondary">
+            🔗 Vincular Cliente Compartido
+          </button>
+        </div>
+      </form>
+
+      <!-- Panel desplegable para compartir un cliente propio con otros comerciantes -->
+      <div id="shareClientBox" class="cycle-edit-box hidden" style="margin-bottom: 18px;">
+        <div class="share-client-header">
+          <div>
+            <strong id="shareClientTitle">🔗 Compartir Cliente</strong>
+            <p class="text-muted" style="margin-top: 2px;">
+              Selecciona con qué comerciantes deseas compartir este cliente. Si ambos le suben Bs. al mismo tiempo, el cliente verá cada ciclo de forma independiente.
+            </p>
+          </div>
+          <button type="button" class="btn-icon" id="btnCloseShareClientBox" title="Cerrar">✕</button>
+        </div>
+        <div id="shareOperatorsList" class="share-operators-grid"></div>
+      </div>
+
       <div class="table-responsive">
         <table class="data-table">
           <thead>
             <tr>
               <th>Nombre del Cliente</th>
               <th>Clave de Acceso</th>
+              <th>Estado / Compartido</th>
               <th>Fecha de Registro</th>
               <th class="text-center">Acciones</th>
             </tr>
           </thead>
           <tbody id="clientsTableBody">
             <tr>
-              <td colspan="4" class="empty-row">No hay clientes registrados todavía.</td>
+              <td colspan="5" class="empty-row">No hay clientes registrados todavía.</td>
             </tr>
           </tbody>
         </table>
@@ -365,8 +393,14 @@
       </form>
     </section>
 
+    <!-- Selector Dinámico Multi-Comerciante para Clientes con Ciclos Activos Independientes -->
+    <section id="clientMultiCyclesWrap" class="hidden">
+      <div id="clientMultiCyclesNotice" class="client-multi-notice hidden"></div>
+      <div id="clientActiveCyclesBar" class="client-cycles-bar"></div>
+    </section>
+
     <!-- Selector de Pestañas por Banco (Ciclos simultáneos e independientes) -->
-    <div class="bank-tabs-bar">
+    <div id="operatorBankTabsBar" class="bank-tabs-bar">
       <button type="button" class="bank-tab active" id="tabBtnBanesco" data-bank="Banesco">
         <div class="bank-tab-left">
           <span class="bank-tab-dot" id="tabDotBanesco"></span>
@@ -436,11 +470,11 @@
         </div>
         <div class="kpi-value" id="kpiTotalClientUsdt">0.00 USDT</div>
         <div class="kpi-footer">
-          <span>Neto descontando <strong>0.425%</strong></span>
+          <span>Neto descontando <strong id="kpiClientFeeLabel">0.425%</strong></span>
         </div>
       </div>
 
-      <!-- KPI 5: Comisión Binance y Mi Comisión (0.425%) en un solo recuadro -->
+      <!-- KPI 5: Comisión Binance y Mi Comisión (% seleccionable) en un solo recuadro -->
       <div class="kpi-card kpi-my-profit">
         <div class="kpi-dual-row">
           <div class="kpi-dual-top">
@@ -456,7 +490,7 @@
 
         <div class="kpi-dual-row">
           <div class="kpi-dual-top">
-            <span class="kpi-dual-label">COMISIÓN X SERVICIO (0.425%)</span>
+            <span class="kpi-dual-label" id="kpiMyCommLabel">COMISIÓN X SERVICIO (0.425%)</span>
             <strong class="kpi-dual-val text-profit" id="kpiTotalMyCommissionUsdt">0.00 USDT</strong>
           </div>
           <div class="kpi-dual-sub">
@@ -489,7 +523,9 @@
               <strong style="color: #065f46; font-size: 1.02rem;" id="completedBannerTitle">CICLO DE COMPRA COMPLETADO</strong>
             </div>
             <div class="cycle-meta" style="color: #047857;">
+              <span id="completedCycleOperatorWrap" class="hidden">Comerciante: <strong id="completedCycleOperatorName">--</strong> • </span>
               <span id="completedCycleClientWrap">Cliente: <strong id="completedCycleClientName">--</strong> • </span>
+              <span>Comisión: <strong id="completedCycleFeeText">0.425%</strong> • </span>
               <span>Cantidad total: <strong id="completedCycleVes">Bs. 0,00</strong> (100% Completado)</span>
               <span>•</span>
               <span>Enviar al Cliente: <strong id="completedCycleClientUsdt">0.00 USDT</strong></span>
@@ -517,6 +553,14 @@
           <div class="form-group flex-1">
             <label for="cycleTargetVesInput">Monto de Bs. a Comprar para este Cliente</label>
             <input type="text" inputmode="decimal" id="cycleTargetVesInput" placeholder="Ej: 250000 (Dejar vacío para sin límite)" autocomplete="off" />
+          </div>
+          <div class="form-group fee-select-group">
+            <label for="cycleFeePercentSelect">💹 % Comisión Servicio</label>
+            <select id="cycleFeePercentSelect" title="Selecciona el porcentaje de comisión de servicio para este ciclo">
+              <option value="0.425">0.425%</option>
+              <option value="0.325">0.325%</option>
+              <option value="0.2">0.2%</option>
+            </select>
           </div>
           <div class="form-group">
             <label for="cycleStartHourSelect">🕒 Hora de Inicio Hoy (Opcional)</label>
@@ -564,7 +608,9 @@
               <strong id="activeCycleName">Ciclo Actual</strong>
             </div>
             <div class="cycle-meta">
+              <span id="activeCycleOperatorWrap" class="hidden">Comerciante: <strong id="activeCycleOperatorName" class="text-gold">--</strong> • </span>
               <span id="activeCycleClientWrap">Cliente: <strong id="activeCycleClientName" class="text-gold">--</strong> • </span>
+              <span>Comisión: <strong id="activeCycleFeeText" class="text-profit">0.425%</strong> • </span>
               <span id="activeCycleTargetWrap" class="hidden">Cantidad total: <strong id="activeCycleTargetText" class="text-gold">Bs. 0,00</strong> (<strong id="activeCycleTargetProgress" class="text-success">0%</strong>) • </span>
               <span>Contando desde: <strong id="activeCycleStartText">--</strong></span>
               <span>•</span>
@@ -573,8 +619,8 @@
           </div>
 
           <div class="cycle-active-actions admin-only" id="adminCycleActions">
-            <button type="button" class="btn btn-secondary" id="btnToggleEditCycle" title="Editar cantidad total de Bs. o cambiar la hora de inicio de hoy">
-              ✏️ Editar Monto / Hora
+            <button type="button" class="btn btn-secondary" id="btnToggleEditCycle" title="Editar cantidad total de Bs., % de comisión o cambiar la hora de inicio de hoy">
+              ✏️ Editar Monto / % / Hora
             </button>
             <button type="button" class="btn btn-success" id="btnStopCycle">
               ⏹ Finalizar y Guardar Ciclo
@@ -585,7 +631,7 @@
           </div>
         </div>
 
-        <!-- Panel desplegable para editar monto de Bs. (o sumar más) y hora de inicio del ciclo activo -->
+        <!-- Panel desplegable para editar monto de Bs. (o sumar más), % comisión y hora de inicio del ciclo activo -->
         <div id="activeCycleEditBox" class="cycle-edit-box hidden admin-only">
           <div class="form-row align-end" style="margin-bottom: 0;">
             <div class="form-group flex-1">
@@ -595,6 +641,14 @@
             <div class="form-group flex-1">
               <label for="addCycleExtraVesInput">➕ O Sumar Bs. Adicionales (Si el cliente mandó más)</label>
               <input type="text" inputmode="decimal" id="addCycleExtraVesInput" placeholder="Ej: 2000000 (Se suma al total actual)" autocomplete="off" />
+            </div>
+            <div class="form-group fee-select-group">
+              <label for="editCycleFeePercentSelect">💹 % Comisión</label>
+              <select id="editCycleFeePercentSelect">
+                <option value="0.425">0.425%</option>
+                <option value="0.325">0.325%</option>
+                <option value="0.2">0.2%</option>
+              </select>
             </div>
             <div class="form-group">
               <label for="editCycleHourSelect">🕒 Hora de Inicio (Hoy)</label>
@@ -671,6 +725,61 @@
         <div>
           <h2>🗂️ Historial de Ciclos Guardados</h2>
           <p class="text-muted">Registro histórico de los ciclos finalizados (Banesco y Banco de Venezuela) con sus totales de VES pagados, USDT comprados y comisiones.</p>
+        </div>
+        <div class="history-header-actions admin-only">
+          <button type="button" class="btn btn-secondary" id="btnToggleMergePanel" title="Combinar dos facturas finalizadas en una sola factura unificada">
+            🔀 Fusionar 2 Facturas
+          </button>
+        </div>
+      </div>
+
+      <!-- Panel desplegable para Fusionar 2 Facturas -->
+      <div id="mergeCyclesPanel" class="cycle-edit-box hidden admin-only" style="margin-top: 0; margin-bottom: 18px;">
+        <div class="share-client-header" style="margin-bottom: 12px;">
+          <div>
+            <strong>🔀 Fusionar Dos Facturas Finalizadas</strong>
+            <p class="text-muted" style="margin-top: 2px;">
+              Selecciona 2 facturas de tu historial para combinarlas en una sola factura con sus órdenes, VES pagados, USDT y tasa promedio unificados.
+            </p>
+          </div>
+          <button type="button" class="btn-icon" id="btnCloseMergePanel" title="Cerrar">✕</button>
+        </div>
+        <div class="form-row align-end">
+          <div class="form-group flex-1">
+            <label for="mergeCycleSelect1">Factura / Ciclo 1</label>
+            <select id="mergeCycleSelect1">
+              <option value="">-- Selecciona la primera factura --</option>
+            </select>
+          </div>
+          <div class="form-group flex-1">
+            <label for="mergeCycleSelect2">Factura / Ciclo 2</label>
+            <select id="mergeCycleSelect2">
+              <option value="">-- Selecciona la segunda factura --</option>
+            </select>
+          </div>
+          <div class="form-group fee-select-group">
+            <label for="mergeFeePercentSelect">💹 % Comisión</label>
+            <select id="mergeFeePercentSelect">
+              <option value="0.425">0.425%</option>
+              <option value="0.325">0.325%</option>
+              <option value="0.2">0.2%</option>
+            </select>
+          </div>
+        </div>
+        <div id="mergePreviewBox" class="merge-preview-box hidden"></div>
+        <div class="merge-panel-footer">
+          <label class="checkbox-inline">
+            <input type="checkbox" id="mergeKeepOriginalsCheck" />
+            <span>Mantener las 2 facturas originales además de crear la fusionada</span>
+          </label>
+          <div style="display: flex; gap: 8px;">
+            <button type="button" class="btn btn-primary" id="btnConfirmMergeCycles">
+              🔀 Fusionar Facturas
+            </button>
+            <button type="button" class="btn btn-outline" id="btnCancelMergeCycles">
+              Cancelar
+            </button>
+          </div>
         </div>
       </div>
 
