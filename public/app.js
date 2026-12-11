@@ -940,7 +940,7 @@ function setupEventListeners() {
     });
   }
 
-  // Finalizar y Guardar Ciclo de la pestaña actual
+  // Finalizar y Guardar Ciclo de la pestaña actual (y descargar la factura fiscal automáticamente)
   document.getElementById('btnStopCycle').addEventListener('click', async () => {
     const bank = state.selectedBank;
     const activeCycle = state.activeCycles[bank];
@@ -952,6 +952,17 @@ function setupEventListeners() {
 
     try {
       await syncActiveCycles(true);
+
+      // Si el ciclo se autocompletó justo durante la sincronización previa, descargar su factura directamente
+      if (!state.activeCycles[bank]) {
+        const autoDone = (state.cycleHistory || []).find((c) => c.id === activeCycle.id);
+        renderAll();
+        if (autoDone && autoDone.id) {
+          exportSavedCycleInvoice(autoDone.id);
+        }
+        return;
+      }
+
       const bankData = state.cyclesData[bank] || { summary: {}, orders: [] };
 
       const res = await apiFetch('/api/cycle/stop', {
@@ -967,7 +978,12 @@ function setupEventListeners() {
       state.cyclesData[bank] = null;
       state.cycleHistory = res.cycleHistory || [];
       renderAll();
-      showAlert(`✅ Ciclo de ${bank} finalizado y guardado en el historial correctamente.`, 'success');
+      showAlert(`✅ Ciclo de ${bank} finalizado y guardado en el historial. Descargando factura automáticamente...`, 'success');
+
+      const finished = res.finishedCycle || (state.cycleHistory || []).find((c) => c.id === activeCycle.id);
+      if (finished && finished.id) {
+        exportSavedCycleInvoice(finished.id);
+      }
     } catch (err) {
       showAlert(`❌ Error al finalizar el ciclo: ${err.message}`, 'error');
     } finally {
@@ -1217,9 +1233,11 @@ function renderMerchantsSection() {
           <td class="text-center"><strong>${m.clientCount || 0}</strong> clientes</td>
           <td class="text-center"><strong>${m.cycleCount || 0}</strong> ciclos</td>
           <td>${formatDateTime(m.createdAt)}</td>
-          <td class="text-center" style="white-space: nowrap;">
-            <button type="button" class="btn-chip" onclick="changeMerchantPassword('${escapeHtml(m.id)}')" title="Cambiar clave del comerciante">🔑 Cambiar Clave</button>
-            <button type="button" class="btn-chip" onclick="deleteMerchantUser('${escapeHtml(m.id)}')" title="Eliminar comerciante">🗑️ Eliminar</button>
+          <td class="text-center">
+            <div class="actions-cell">
+              <button type="button" class="btn-chip" onclick="changeMerchantPassword('${escapeHtml(m.id)}')" title="Cambiar clave del comerciante">🔑 Cambiar Clave</button>
+              <button type="button" class="btn-chip" onclick="deleteMerchantUser('${escapeHtml(m.id)}')" title="Eliminar comerciante">🗑️ Eliminar</button>
+            </div>
           </td>
         </tr>
       `;
@@ -1341,7 +1359,7 @@ function renderClientsSection(selectedClientId = null) {
           <td>${passCell}</td>
           <td>${statusCell}</td>
           <td>${formatDateTime(c.createdAt)}</td>
-          <td class="text-center" style="white-space: nowrap;">${actionsCell}</td>
+          <td class="text-center"><div class="actions-cell">${actionsCell}</div></td>
         </tr>
       `;
     })
@@ -2222,11 +2240,13 @@ function renderHistoryTable() {
             ${feeControlHtml}
           </td>
           <td class="text-right">${formatVes(s.avgRateGross)}</td>
-          <td class="text-center" style="white-space: nowrap;">
-            ${verBtn}
-            <button class="btn-chip" onclick="exportSavedCycleInvoice('${escapeHtml(c.id)}')" title="Descargar Factura Estilo Fiscal de este ciclo">🧾 Factura</button>
-            <button class="btn-chip" onclick="exportSavedCycleExcel('${escapeHtml(c.id)}')" title="Descargar Excel de este ciclo">📊 Excel</button>
-            ${delBtn}
+          <td class="text-center">
+            <div class="actions-cell">
+              ${verBtn}
+              <button class="btn-chip" onclick="exportSavedCycleInvoice('${escapeHtml(c.id)}')" title="Descargar Factura Estilo Fiscal de este ciclo">🧾 Factura</button>
+              <button class="btn-chip" onclick="exportSavedCycleExcel('${escapeHtml(c.id)}')" title="Descargar Excel de este ciclo">📊 Excel</button>
+              ${delBtn}
+            </div>
           </td>
         </tr>
       `;
