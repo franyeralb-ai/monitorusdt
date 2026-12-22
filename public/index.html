@@ -497,6 +497,19 @@
             Equivalente: <strong id="kpiTotalMyCommissionVes" class="text-gold">Bs. 0,00</strong>
           </div>
         </div>
+
+        <div id="kpiSpreadDivider" class="kpi-dual-divider super-admin-only hidden"></div>
+
+        <div id="kpiSpreadRow" class="kpi-dual-row kpi-spread-row super-admin-only hidden" title="Ganancia extra por recargo manual en Bs./USDT — Exclusivo Admin Supremo">
+          <div class="kpi-dual-top">
+            <span class="kpi-dual-label kpi-spread-label" id="kpiSpreadLabel">🔒 EXTRA (+0,50 Bs/USDT)</span>
+            <strong class="kpi-dual-val kpi-spread-val" id="kpiSpreadProfitUsdt">+0.00 USDT</strong>
+          </div>
+          <div class="kpi-dual-sub kpi-spread-sub">
+            <span>Eq: <strong id="kpiSpreadProfitVes">Bs. 0,00</strong></span>
+            <span>• Real: <strong id="kpiTotalRealProfitUsdt" class="text-success">0.00 USDT</strong> (<strong id="kpiTotalRealProfitVes">Bs. 0,00</strong>)</span>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -562,6 +575,10 @@
               <option value="0.2">0.2%</option>
             </select>
           </div>
+          <div class="form-group spread-input-group super-admin-only hidden">
+            <label for="cycleSpreadVesInput">🔒 +Bs/USDT (Opcional)</label>
+            <input type="text" inputmode="decimal" id="cycleSpreadVesInput" placeholder="0 (ej: 0,50 / 1 / 2)" autocomplete="off" title="Exclusivo Admin Supremo: suma estos Bs. extra a la tasa de cada compra (ej: 0,50, 1, 2, 3). Déjalo vacío o en 0 para usar tasa real." />
+          </div>
           <div class="form-group">
             <label for="cycleStartHourSelect">🕒 Hora de Inicio Hoy (Opcional)</label>
             <div class="time-select-group" title="Elige la hora, minuto y segundo de hoy sin escribir, o déjalo en 'Ahora' para iniciar en vivo">
@@ -611,6 +628,7 @@
               <span id="activeCycleOperatorWrap" class="hidden">Comerciante: <strong id="activeCycleOperatorName" class="text-gold">--</strong> • </span>
               <span id="activeCycleClientWrap">Cliente: <strong id="activeCycleClientName" class="text-gold">--</strong> • </span>
               <span>Comisión: <strong id="activeCycleFeeText" class="text-profit">0.425%</strong> • </span>
+              <span id="activeCycleSpreadWrap" class="hidden">Extra: <strong id="activeCycleSpreadText" class="text-success">🔒 +Bs. 0,00/USDT</strong> • </span>
               <span id="activeCycleTargetWrap" class="hidden">Cantidad total: <strong id="activeCycleTargetText" class="text-gold">Bs. 0,00</strong> (<strong id="activeCycleTargetProgress" class="text-success">0%</strong>) • </span>
               <span>Contando desde: <strong id="activeCycleStartText">--</strong></span>
               <span>•</span>
@@ -649,6 +667,10 @@
                 <option value="0.325">0.325%</option>
                 <option value="0.2">0.2%</option>
               </select>
+            </div>
+            <div class="form-group spread-input-group super-admin-only hidden">
+              <label for="editCycleSpreadVesInput">🔒 +Bs/USDT</label>
+              <input type="text" inputmode="decimal" id="editCycleSpreadVesInput" placeholder="0 (ej: 0,50 / 1 / 2)" autocomplete="off" title="Exclusivo Admin Supremo: Bs. extra por USDT en cada compra de este ciclo (0 para quitar)" />
             </div>
             <div class="form-group">
               <label for="editCycleHourSelect">🕒 Hora de Inicio (Hoy)</label>

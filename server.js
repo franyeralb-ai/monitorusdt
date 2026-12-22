@@ -14,6 +14,83 @@ const BINANCE_BASE_URL = process.env.BINANCE_BASE_URL || 'https://api.binance.co
 
 const ALLOWED_SERVICE_FEES = [0.425, 0.325, 0.2];
 
+function parseSpreadVesInput(rawVal) {
+  if (rawVal === undefined || rawVal === null) return 0;
+  if (typeof rawVal === 'number') {
+    if (!Number.isFinite(rawVal) || rawVal < 0) return null;
+    return Math.round(rawVal * 10000) / 10000;
+  }
+  const rawStr = String(rawVal).trim();
+  if (rawStr === '') return 0;
+  const cleaned = rawStr.replace(/[^\d.,-]/g, '');
+  if (!cleaned || cleaned.includes('-')) return null;
+  let normalized = cleaned;
+  if (cleaned.includes('.') && cleaned.includes(',')) {
+    if (cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.')) {
+      normalized = cleaned.replace(/\./g, '').replace(',', '.');
+    } else {
+      normalized = cleaned.replace(/,/g, '');
+    }
+  } else if (cleaned.includes(',')) {
+    normalized = cleaned.replace(',', '.');
+  }
+  const num = Number(normalized);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.round(num * 10000) / 10000;
+}
+
+function sanitizeOrderForExternal(order) {
+  if (!order || typeof order !== 'object') return order;
+  const {
+    priceSpreadVes,
+    realUnitPrice,
+    realAmountUsdt,
+    realNetUsdt,
+    spreadProfitUsdt,
+    spreadProfitVes,
+    ...clean
+  } = order;
+  return clean;
+}
+
+function sanitizeSummaryForExternal(summary) {
+  if (!summary || typeof summary !== 'object') return summary;
+  const {
+    priceSpreadVes,
+    realAvgRateGross,
+    totalRealUsdtGross,
+    totalRealUsdtNet,
+    totalSpreadProfitUsdt,
+    totalSpreadProfitVes,
+    totalRealProfitUsdt,
+    totalRealProfitVes,
+    ...clean
+  } = summary;
+  return clean;
+}
+
+function sanitizeOrderSummaryForExternal(built) {
+  if (!built || typeof built !== 'object') return built;
+  return {
+    ...built,
+    summary: sanitizeSummaryForExternal(built.summary),
+    orders: Array.isArray(built.orders) ? built.orders.map(sanitizeOrderForExternal) : []
+  };
+}
+
+function sanitizeCycleForExternal(cycle) {
+  if (!cycle || typeof cycle !== 'object') return cycle;
+  const { priceSpreadVes, ...rest } = cycle;
+  const clean = { ...rest };
+  if (clean.summary) {
+    clean.summary = sanitizeSummaryForExternal(clean.summary);
+  }
+  if (Array.isArray(clean.orders)) {
+    clean.orders = clean.orders.map(sanitizeOrderForExternal);
+  }
+  return clean;
+}
+
 function normalizeServiceFeePercent(val, fallback = 0.425) {
   const num = Number(val);
   if (Number.isFinite(num)) {
@@ -30,8 +107,8 @@ function formatServiceFeeLabel(val) {
   return `${pct}%`;
 }
 
-// Recalcular comisión de servicio y monto líquido al cliente de un ciclo usando un porcentaje específico
-function recalculateCycleWithFee(cycle, targetFeePercent) {
+// Recalcular un ciclo completo aplicando % de servicio y/o spread manual en Bs./USDT (partiendo siempre de la tasa real original)
+function recalculateCycleWithFee(cycle, targetFeePercent, targetSpreadVes = undefined) {
   if (!cycle) return cycle;
   const s = cycle.summary || {};
   const feePercent = normalizeServiceFeePercent(
@@ -42,48 +119,161 @@ function recalculateCycleWithFee(cycle, targetFeePercent) {
   );
   const feeRate = feePercent / 100;
 
-  const totalVes = Number(s.totalVes || 0);
-  const totalUsdtGross = Number(s.totalUsdtGross || 0);
-  const totalCommissionUsdt = Number(s.totalCommissionUsdt || 0);
-  const totalCommissionVes = Number(s.totalCommissionVes || 0);
-  const totalUsdtNet = totalUsdtGross > 0
-    ? Math.max(0, totalUsdtGross - totalCommissionUsdt)
-    : Number(s.totalUsdtNet || 0);
+  const prevCycleSpread = Number(
+    cycle.priceSpreadVes !== undefined
+      ? cycle.priceSpreadVes
+      : (s.priceSpreadVes !== undefined ? s.priceSpreadVes : 0)
+  ) || 0;
+  const explicitSpreadChange = targetSpreadVes !== undefined;
+  const effectiveCycleSpread = explicitSpreadChange
+    ? Math.max(0, Number(targetSpreadVes) || 0)
+    : prevCycleSpread;
+
+  const rawOrders = Array.isArray(cycle.orders) ? cycle.orders : [];
+  const updatedOrders = rawOrders.map((o) => {
+    const oTotalVes = Number(o.totalVes || 0);
+    const comm = Number(o.commissionUsdt || 0);
+    const orderPrevSpread = Number(
+      o.priceSpreadVes !== undefined ? o.priceSpreadVes : prevCycleSpread
+    ) || 0;
+
+    let realUnitPrice = Number(o.realUnitPrice || 0);
+    if (!(realUnitPrice > 0)) {
+      const curPrice = Number(o.unitPrice || 0);
+      if (orderPrevSpread > 0 && curPrice > orderPrevSpread) {
+        realUnitPrice = curPrice - orderPrevSpread;
+      } else if (curPrice > 0) {
+        realUnitPrice = curPrice;
+      } else if (Number(o.amountUsdt || 0) > 0 && oTotalVes > 0) {
+        realUnitPrice = oTotalVes / Number(o.amountUsdt);
+      }
+    }
+
+    let realAmountUsdt = Number(o.realAmountUsdt || 0);
+    if (!(realAmountUsdt > 0)) {
+      if (orderPrevSpread > 0 && realUnitPrice > 0 && oTotalVes > 0) {
+        realAmountUsdt = oTotalVes / realUnitPrice;
+      } else {
+        realAmountUsdt = Number(o.amountUsdt || 0);
+      }
+    }
+    const realNetUsdt = Math.max(0, realAmountUsdt - comm);
+
+    const orderSpread = explicitSpreadChange ? effectiveCycleSpread : orderPrevSpread;
+    const unitPrice = (orderSpread > 0 && realUnitPrice > 0)
+      ? (realUnitPrice + orderSpread)
+      : realUnitPrice;
+    const amountUsdt = (orderSpread > 0 && unitPrice > 0 && oTotalVes > 0)
+      ? (oTotalVes / unitPrice)
+      : realAmountUsdt;
+    const netUsdt = Math.max(0, amountUsdt - comm);
+    const commissionVes = comm * unitPrice;
+
+    const effectiveRealRate = (realAmountUsdt > 0 && oTotalVes > 0)
+      ? (oTotalVes / realAmountUsdt)
+      : realUnitPrice;
+    const spreadProfitUsdt = orderSpread > 0 ? Math.max(0, realNetUsdt - netUsdt) : 0;
+    const spreadProfitVes = orderSpread > 0 ? (spreadProfitUsdt * effectiveRealRate) : 0;
+
+    const myCommUsdt = netUsdt * feeRate;
+    const myCommVes = myCommUsdt * unitPrice;
+
+    return {
+      ...o,
+      unitPrice,
+      amountUsdt,
+      netUsdt,
+      commissionVes,
+      priceSpreadVes: orderSpread,
+      realUnitPrice,
+      realAmountUsdt,
+      realNetUsdt,
+      spreadProfitUsdt,
+      spreadProfitVes,
+      clientFeeUsdt: myCommUsdt,
+      clientFeeVes: myCommVes,
+      myCommissionUsdt: myCommUsdt,
+      myCommissionVes: myCommVes,
+      clientUsdt: Math.max(0, netUsdt - myCommUsdt)
+    };
+  });
+
+  let totalVes = 0;
+  let totalUsdtGross = 0;
+  let totalCommissionUsdt = 0;
+  let totalCommissionVes = 0;
+  let totalUsdtNet = 0;
+  let totalRealUsdtGross = 0;
+  let totalRealUsdtNet = 0;
+  let totalSpreadProfitUsdt = 0;
+  let totalSpreadProfitVes = 0;
+  let realAvgRateGross = Number(s.realAvgRateGross || 0);
+
+  if (updatedOrders.length > 0) {
+    for (const o of updatedOrders) {
+      totalVes += Number(o.totalVes || 0);
+      totalUsdtGross += Number(o.amountUsdt || 0);
+      totalCommissionUsdt += Number(o.commissionUsdt || 0);
+      totalCommissionVes += Number(o.commissionVes || 0);
+      totalUsdtNet += Number(o.netUsdt || 0);
+      totalRealUsdtGross += Number(o.realAmountUsdt || 0);
+      totalRealUsdtNet += Number(o.realNetUsdt || 0);
+      totalSpreadProfitUsdt += Number(o.spreadProfitUsdt || 0);
+      totalSpreadProfitVes += Number(o.spreadProfitVes || 0);
+    }
+    realAvgRateGross = totalRealUsdtGross > 0 ? (totalVes / totalRealUsdtGross) : realAvgRateGross;
+  } else {
+    totalVes = Number(s.totalVes || 0);
+    totalCommissionUsdt = Number(s.totalCommissionUsdt || 0);
+    if (!(realAvgRateGross > 0)) {
+      const curAvg = Number(s.avgRateGross || (Number(s.totalUsdtGross || 0) > 0 ? totalVes / Number(s.totalUsdtGross) : 0));
+      realAvgRateGross = (prevCycleSpread > 0 && curAvg > prevCycleSpread) ? (curAvg - prevCycleSpread) : curAvg;
+    }
+    totalRealUsdtGross = Number(s.totalRealUsdtGross || 0) ||
+      (realAvgRateGross > 0 ? (totalVes / realAvgRateGross) : Number(s.totalUsdtGross || 0));
+    totalRealUsdtNet = Math.max(0, totalRealUsdtGross - totalCommissionUsdt);
+
+    const calcRate = (effectiveCycleSpread > 0 && realAvgRateGross > 0)
+      ? (realAvgRateGross + effectiveCycleSpread)
+      : realAvgRateGross;
+    totalUsdtGross = (effectiveCycleSpread > 0 && calcRate > 0 && totalVes > 0)
+      ? (totalVes / calcRate)
+      : totalRealUsdtGross;
+    totalUsdtNet = Math.max(0, totalUsdtGross - totalCommissionUsdt);
+    totalCommissionVes = totalCommissionUsdt * calcRate;
+    totalSpreadProfitUsdt = effectiveCycleSpread > 0 ? Math.max(0, totalRealUsdtNet - totalUsdtNet) : 0;
+    totalSpreadProfitVes = effectiveCycleSpread > 0 ? (totalSpreadProfitUsdt * realAvgRateGross) : 0;
+  }
+
   const avgRateGross = totalUsdtGross > 0 ? totalVes / totalUsdtGross : Number(s.avgRateGross || 0);
   const avgRateNet = totalUsdtNet > 0 ? totalVes / totalUsdtNet : Number(s.avgRateNet || 0);
-
   const totalMyCommissionUsdt = totalUsdtNet * feeRate;
   const totalMyCommissionVes = totalMyCommissionUsdt * avgRateGross;
   const totalClientFeeUsdt = totalMyCommissionUsdt;
   const totalClientFeeVes = totalMyCommissionVes;
   const totalClientUsdt = Math.max(0, totalUsdtNet - totalMyCommissionUsdt);
   const avgRateClient = totalClientUsdt > 0 ? totalVes / totalClientUsdt : 0;
+  const totalRealProfitUsdt = totalMyCommissionUsdt + totalSpreadProfitUsdt;
+  const totalRealProfitVes = totalMyCommissionVes + totalSpreadProfitVes;
 
-  const updatedOrders = Array.isArray(cycle.orders)
-    ? cycle.orders.map((o) => {
-        const amt = Number(o.amountUsdt || 0);
-        const comm = Number(o.commissionUsdt || 0);
-        const net = Math.max(0, amt - comm);
-        const uPrice = Number(o.unitPrice || avgRateGross || 0);
-        const myCommUsdt = net * feeRate;
-        return {
-          ...o,
-          netUsdt: net,
-          clientFeeUsdt: myCommUsdt,
-          clientFeeVes: myCommUsdt * uPrice,
-          myCommissionUsdt: myCommUsdt,
-          myCommissionVes: myCommUsdt * uPrice,
-          clientUsdt: Math.max(0, net - myCommUsdt)
-        };
-      })
-    : [];
+  const cleanedCycle = { ...cycle };
+  if (effectiveCycleSpread > 0) {
+    cleanedCycle.priceSpreadVes = effectiveCycleSpread;
+  } else {
+    cleanedCycle.priceSpreadVes = 0;
+  }
 
   return {
-    ...cycle,
+    ...cleanedCycle,
     serviceFeePercent: feePercent,
     summary: {
       ...s,
       serviceFeePercent: feePercent,
+      priceSpreadVes: effectiveCycleSpread,
+      realAvgRateGross,
+      orderCount: updatedOrders.length > 0 ? updatedOrders.length : Number(s.orderCount || 0),
+      completedCount: updatedOrders.length > 0 ? updatedOrders.filter((o) => o.isCompleted).length : Number(s.completedCount || 0),
+      paidPendingCount: updatedOrders.length > 0 ? updatedOrders.filter((o) => !o.isCompleted).length : Number(s.paidPendingCount || 0),
       totalVes,
       totalUsdtGross,
       totalUsdtNet,
@@ -94,6 +284,12 @@ function recalculateCycleWithFee(cycle, targetFeePercent) {
       totalMyCommissionUsdt,
       totalMyCommissionVes,
       totalClientUsdt,
+      totalRealUsdtGross,
+      totalRealUsdtNet,
+      totalSpreadProfitUsdt,
+      totalSpreadProfitVes,
+      totalRealProfitUsdt,
+      totalRealProfitVes,
       avgRateGross,
       avgRateNet,
       avgRateClient
@@ -668,12 +864,12 @@ async function fetchC2CBuyOrders({ startTime, endTime, apiKey, secretKey }) {
   return Array.from(allRawOrders.values());
 }
 
-// Normalizar orden y calcular métricas exactas de VES, USDT, Comisión Binance y Comisión Propia (0.425%)
-function normalizeOrder(rawOrder, serviceFeePercent = 0.425) {
+// Normalizar orden y calcular métricas exactas de VES, USDT, Comisión Binance, Spread oculto (+0.50 Bs solo Admin) y Comisión Propia
+function normalizeOrder(rawOrder, serviceFeePercent = 0.425, priceSpreadVes = 0) {
   const createTime = Number(rawOrder.createTime || 0);
-  const amountUsdt = parseFloat(rawOrder.amount || '0') || 0;
+  const realAmountUsdt = parseFloat(rawOrder.amount || '0') || 0;
   const totalVes = parseFloat(rawOrder.totalPrice || '0') || 0;
-  const unitPrice = parseFloat(rawOrder.unitPrice || '0') || (amountUsdt > 0 ? totalVes / amountUsdt : 0);
+  const realUnitPrice = parseFloat(rawOrder.unitPrice || '0') || (realAmountUsdt > 0 ? totalVes / realAmountUsdt : 0);
 
   const makerCommission = parseFloat(rawOrder.commission || '0') || 0;
   const takerCommission = parseFloat(rawOrder.takerCommission || '0') || 0;
@@ -688,13 +884,25 @@ function normalizeOrder(rawOrder, serviceFeePercent = 0.425) {
     commissionUsdt = Math.max(makerCommission, takerCommission);
   }
 
+  const realNetUsdt = Math.max(0, realAmountUsdt - commissionUsdt);
+
+  // Spread oculto (+0.50 Bs por USDT, exclusivo del Admin Supremo):
+  // Se suma +0.50 Bs a la tasa de compra manteniendo los VES Pagados reales exactos,
+  // y se recalculan los USDT Comprados y USDT Netos sobre esa tasa incrementada.
+  const spreadVes = Number(priceSpreadVes) > 0 ? Number(priceSpreadVes) : 0;
+  const unitPrice = (spreadVes > 0 && realUnitPrice > 0) ? (realUnitPrice + spreadVes) : realUnitPrice;
+  const amountUsdt = (spreadVes > 0 && unitPrice > 0 && totalVes > 0) ? (totalVes / unitPrice) : realAmountUsdt;
   const netUsdt = Math.max(0, amountUsdt - commissionUsdt);
   const commissionVes = commissionUsdt * unitPrice;
 
-  // El cliente cubre la comisión de Binance y el 0.425% de comisión de servicio:
+  const effectiveRealRate = (realAmountUsdt > 0 && totalVes > 0) ? (totalVes / realAmountUsdt) : realUnitPrice;
+  const spreadProfitUsdt = spreadVes > 0 ? Math.max(0, realNetUsdt - netUsdt) : 0;
+  const spreadProfitVes = spreadVes > 0 ? (spreadProfitUsdt * effectiveRealRate) : 0;
+
+  // El cliente cubre la comisión de Binance y el % de comisión de servicio seleccionado:
   // - Los USDT Netos comprados (netUsdt) ya tienen descontada la comisión de Binance.
-  // - La comisión del servicio (myCommissionUsdt) es el 0.425% íntegro sobre netUsdt.
-  // - Lo que se envía al cliente (clientUsdt) es netUsdt menos el 0.425% de comisión de servicio.
+  // - La comisión del servicio (myCommissionUsdt) es el % seleccionado sobre netUsdt.
+  // - Lo que se envía al cliente (clientUsdt) es netUsdt menos esa comisión de servicio.
   const feeRate = Number(serviceFeePercent) / 100;
   const myCommissionUsdt = netUsdt * feeRate;
   const myCommissionVes = myCommissionUsdt * unitPrice;
@@ -734,6 +942,12 @@ function normalizeOrder(rawOrder, serviceFeePercent = 0.425) {
     commissionVes,
     makerCommission,
     takerCommission,
+    priceSpreadVes: spreadVes,
+    realUnitPrice,
+    realAmountUsdt,
+    realNetUsdt,
+    spreadProfitUsdt,
+    spreadProfitVes,
     advertisementRole: role || 'TAKER',
     orderStatus: statusRaw,
     statusLabel,
@@ -781,7 +995,8 @@ function buildOrderSummary(orders, {
   includePaidPending = true,
   preExistingCompletedIds = [],
   targetVes = null,
-  serviceFeePercent = 0.425
+  serviceFeePercent = 0.425,
+  priceSpreadVes = 0
 }) {
   const startMs = Number(startTime || 0);
   const endMs = Number(endTime || Date.now()) + 120000;
@@ -837,6 +1052,10 @@ function buildOrderSummary(orders, {
         const cappedNetUsdt = o.netUsdt * ratio;
         const cappedMyCommUsdt = cappedNetUsdt * feeRate;
         const cappedClientFeeUsdt = cappedMyCommUsdt;
+        const cappedRealAmountUsdt = Number(o.realAmountUsdt !== undefined ? o.realAmountUsdt : o.amountUsdt) * ratio;
+        const cappedRealNetUsdt = Number(o.realNetUsdt !== undefined ? o.realNetUsdt : o.netUsdt) * ratio;
+        const cappedSpreadProfitUsdt = Number(o.spreadProfitUsdt || 0) * ratio;
+        const cappedSpreadProfitVes = Number(o.spreadProfitVes || 0) * ratio;
         cappedList.push({
           ...o,
           totalVes: remainingVes,
@@ -844,6 +1063,10 @@ function buildOrderSummary(orders, {
           commissionUsdt: cappedCommissionUsdt,
           commissionVes: cappedCommissionVes,
           netUsdt: cappedNetUsdt,
+          realAmountUsdt: cappedRealAmountUsdt,
+          realNetUsdt: cappedRealNetUsdt,
+          spreadProfitUsdt: cappedSpreadProfitUsdt,
+          spreadProfitVes: cappedSpreadProfitVes,
           clientFeeUsdt: cappedClientFeeUsdt,
           clientFeeVes: cappedClientFeeUsdt * o.unitPrice,
           myCommissionUsdt: cappedMyCommUsdt,
@@ -865,6 +1088,10 @@ function buildOrderSummary(orders, {
   let totalUsdtNet = 0;
   let totalCommissionUsdt = 0;
   let totalCommissionVes = 0;
+  let totalRealUsdtGross = 0;
+  let totalRealUsdtNet = 0;
+  let totalSpreadProfitUsdt = 0;
+  let totalSpreadProfitVes = 0;
   let completedCount = 0;
   let paidPendingCount = 0;
 
@@ -874,6 +1101,10 @@ function buildOrderSummary(orders, {
     totalUsdtNet += o.netUsdt;
     totalCommissionUsdt += o.commissionUsdt;
     totalCommissionVes += o.commissionVes;
+    totalRealUsdtGross += Number(o.realAmountUsdt !== undefined ? o.realAmountUsdt : (o.amountUsdt || 0));
+    totalRealUsdtNet += Number(o.realNetUsdt !== undefined ? o.realNetUsdt : (o.netUsdt || 0));
+    totalSpreadProfitUsdt += Number(o.spreadProfitUsdt || 0);
+    totalSpreadProfitVes += Number(o.spreadProfitVes || 0);
     if (o.isCompleted) completedCount++;
     else paidPendingCount++;
   }
@@ -891,10 +1122,16 @@ function buildOrderSummary(orders, {
   const totalClientFeeVes = totalMyCommissionVes;
   const totalClientUsdt = Math.max(0, totalUsdtNet - totalMyCommissionUsdt);
   const avgRateClient = totalClientUsdt > 0 ? totalVes / totalClientUsdt : 0;
+  const totalRealProfitUsdt = totalMyCommissionUsdt + totalSpreadProfitUsdt;
+  const totalRealProfitVes = totalMyCommissionVes + totalSpreadProfitVes;
+  const firstOrderSpread = filteredOrders.find((o) => Number(o.priceSpreadVes || 0) > 0);
+  const effectiveSpreadVes = Number(priceSpreadVes || 0) ||
+    (firstOrderSpread ? Number(firstOrderSpread.priceSpreadVes) : 0);
 
   return {
     summary: {
       serviceFeePercent: feePercent,
+      priceSpreadVes: effectiveSpreadVes,
       orderCount: filteredOrders.length,
       completedCount,
       paidPendingCount,
@@ -909,6 +1146,12 @@ function buildOrderSummary(orders, {
       totalMyCommissionUsdt,
       totalMyCommissionVes,
       totalClientUsdt,
+      totalRealUsdtGross,
+      totalRealUsdtNet,
+      totalSpreadProfitUsdt,
+      totalSpreadProfitVes,
+      totalRealProfitUsdt,
+      totalRealProfitVes,
       avgRateGross,
       avgRateNet,
       avgRateClient,
@@ -1220,6 +1463,7 @@ const server = http.createServer(async (req, res) => {
             }))
           : [];
 
+        const isSuperAdmin = authSession.role === 'ADMIN';
         return sendJson(res, 200, {
           ok: true,
           role: authSession.role,
@@ -1235,13 +1479,21 @@ const server = http.createServer(async (req, res) => {
             apiKey: ws.config.apiKey || '',
             secretKey: ws.config.secretKey || '',
             defaultPayMethod: ws.config.defaultPayMethod || 'Banesco',
-            serviceFeePercent: normalizeServiceFeePercent(ws.config.serviceFeePercent, 0.425)
+            serviceFeePercent: normalizeServiceFeePercent(ws.config.serviceFeePercent, 0.425),
+            manualSpreadEnabled: isSuperAdmin
           },
           merchants: merchantsSummary,
           shareableOperators: getShareableOperatorsList(data, authSession),
           clients: getWorkspaceClients(data, authSession),
-          activeCycles: ws.activeCycles,
-          cycleHistory: ws.cycleHistory
+          activeCycles: isSuperAdmin
+            ? ws.activeCycles
+            : {
+                'Banesco': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banesco']),
+                'Banco de Venezuela': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banco de Venezuela'])
+              },
+          cycleHistory: isSuperAdmin
+            ? ws.cycleHistory
+            : (ws.cycleHistory || []).map(sanitizeCycleForExternal)
         });
       } else {
         // Vista exclusiva del Cliente: busca sus ciclos activos y cerrados a través de TODOS los operadores (Admin y Comerciantes que lo compartan)
@@ -1264,12 +1516,12 @@ const server = http.createServer(async (req, res) => {
             const ac = op.ws.activeCycles && op.ws.activeCycles[bankKey];
             if (ac && cycleBelongsToClient(ac, authSession, op.merchantId)) {
               if (opHasCreds) anyHasCredentials = true;
-              const enrichedCycle = {
+              const enrichedCycle = sanitizeCycleForExternal({
                 ...ac,
                 operatorId: op.id,
                 operatorName: op.name,
                 serviceFeePercent: normalizeServiceFeePercent(ac.serviceFeePercent, op.ws.config && op.ws.config.serviceFeePercent)
-              };
+              });
               clientActiveCyclesList.push({
                 key: `${op.id}::${bankKey}`,
                 operatorId: op.id,
@@ -1285,11 +1537,11 @@ const server = http.createServer(async (req, res) => {
 
           for (const hc of op.ws.cycleHistory || []) {
             if (cycleBelongsToClient(hc, authSession, op.merchantId)) {
-              clientHistory.push({
+              clientHistory.push(sanitizeCycleForExternal({
                 ...hc,
                 operatorId: hc.operatorId || op.id,
                 operatorName: hc.operatorName || op.name
-              });
+              }));
             }
           }
         }
@@ -1813,6 +2065,13 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
+      const parsedSpread = authSession.role === 'ADMIN'
+        ? parseSpreadVesInput(body.priceSpreadVes)
+        : 0;
+      if (parsedSpread === null) {
+        return sendJson(res, 400, { ok: false, error: 'El recargo por USDT en Bs. debe ser un número válido mayor o igual a 0 (ej: 0,50, 1, 2, 3).' });
+      }
+
       const newCycle = {
         id: `ciclo_${payMethod.replace(/\s+/g, '_')}_${syncedNow}`,
         name,
@@ -1821,6 +2080,7 @@ const server = http.createServer(async (req, res) => {
         operatorId: myOpId,
         operatorName: myOpName,
         serviceFeePercent,
+        priceSpreadVes: parsedSpread,
         targetVes: targetVes > 0 ? targetVes : null,
         startTime,
         payMethod,
@@ -1831,11 +2091,17 @@ const server = http.createServer(async (req, res) => {
       ws.activeCycles[payMethod] = newCycle;
       saveData(data);
 
+      const isSuperAdmin = authSession.role === 'ADMIN';
       return sendJson(res, 200, {
         ok: true,
         message: `Ciclo de ${payMethod} iniciado para ${clientName} (Comisión: ${serviceFeePercent}%).`,
-        activeCycle: newCycle,
-        activeCycles: ws.activeCycles,
+        activeCycle: isSuperAdmin ? newCycle : sanitizeCycleForExternal(newCycle),
+        activeCycles: isSuperAdmin
+          ? ws.activeCycles
+          : {
+              'Banesco': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banesco']),
+              'Banco de Venezuela': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banco de Venezuela'])
+            },
         serviceFeePercent
       });
     }
@@ -1868,6 +2134,15 @@ const server = http.createServer(async (req, res) => {
         targetCycle.serviceFeePercent = newFee;
         ws.config.serviceFeePercent = newFee;
         ws.config.updatedAt = Date.now();
+      }
+
+      // Actualizar recargo manual en Bs./USDT (exclusivo Admin Supremo)
+      if (body.priceSpreadVes !== undefined && authSession.role === 'ADMIN') {
+        const parsedSpread = parseSpreadVesInput(body.priceSpreadVes);
+        if (parsedSpread === null) {
+          return sendJson(res, 400, { ok: false, error: 'Ingresa un monto válido en Bs./USDT mayor o igual a 0 (ej: 0,50, 1, 2, 3).' });
+        }
+        targetCycle.priceSpreadVes = parsedSpread;
       }
 
       // Actualizar hora de inicio del ciclo del día de hoy si fue modificada
@@ -1947,6 +2222,14 @@ const server = http.createServer(async (req, res) => {
         0.425
       );
 
+      const preservedSpread = authSession.role === 'ADMIN'
+        ? (foundCycle.priceSpreadVes !== undefined
+            ? Number(foundCycle.priceSpreadVes)
+            : (foundCycle.summary && foundCycle.summary.priceSpreadVes !== undefined
+                ? Number(foundCycle.summary.priceSpreadVes)
+                : 0))
+        : 0;
+
       const reopenedCycle = {
         id: foundCycle.id,
         name: updatedName,
@@ -1955,6 +2238,7 @@ const server = http.createServer(async (req, res) => {
         operatorId: foundCycle.operatorId || myOpId,
         operatorName: foundCycle.operatorName || myOpName,
         serviceFeePercent: preservedFee,
+        priceSpreadVes: preservedSpread,
         targetVes: updatedTargetVes,
         startTime: updatedStartTime,
         payMethod,
@@ -1995,15 +2279,24 @@ const server = http.createServer(async (req, res) => {
         targetCycle.serviceFeePercent !== undefined ? targetCycle.serviceFeePercent : (body.summary && body.summary.serviceFeePercent),
         ws.config.serviceFeePercent || 0.425
       );
+      const priceSpreadVes = authSession.role === 'ADMIN'
+        ? (targetCycle.priceSpreadVes !== undefined
+            ? Number(targetCycle.priceSpreadVes)
+            : (body.summary && body.summary.priceSpreadVes !== undefined
+                ? Number(body.summary.priceSpreadVes)
+                : 0))
+        : 0;
 
       const rawFinishedCycle = {
         ...targetCycle,
         operatorId: targetCycle.operatorId || myOpId,
         operatorName: targetCycle.operatorName || myOpName,
         serviceFeePercent: feePercent,
+        priceSpreadVes,
         endTime,
         summary: {
           serviceFeePercent: feePercent,
+          priceSpreadVes,
           orderCount: 0,
           totalVes: 0,
           totalUsdtGross: 0,
@@ -2023,12 +2316,20 @@ const server = http.createServer(async (req, res) => {
       ws.activeCycles[payMethod] = null;
       saveData(data);
 
+      const isSuperAdmin = authSession.role === 'ADMIN';
       return sendJson(res, 200, {
         ok: true,
         message: `Ciclo de ${payMethod} finalizado y guardado en el historial (${feePercent}%).`,
-        finishedCycle,
-        activeCycles: ws.activeCycles,
-        cycleHistory: ws.cycleHistory
+        finishedCycle: isSuperAdmin ? finishedCycle : sanitizeCycleForExternal(finishedCycle),
+        activeCycles: isSuperAdmin
+          ? ws.activeCycles
+          : {
+              'Banesco': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banesco']),
+              'Banco de Venezuela': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banco de Venezuela'])
+            },
+        cycleHistory: isSuperAdmin
+          ? ws.cycleHistory
+          : (ws.cycleHistory || []).map(sanitizeCycleForExternal)
       });
     }
 
@@ -2061,22 +2362,31 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // 7b. Editar VES Pagados y/o % de comisión de servicio de un ciclo guardado en el historial y recalcular todos sus montos
+    // 7b. Editar VES Pagados, % de comisión y/o recargo manual (+Bs/USDT, solo Admin) de un ciclo guardado en el historial
     if (req.method === 'POST' && pathname === '/api/cycle/history-update') {
       const body = await readJsonBody(req);
       const cycleId = String(body.cycleId || '').trim();
       const hasVesUpdate = body.totalVes !== undefined && body.totalVes !== null && body.totalVes !== '';
       const hasFeeUpdate = body.serviceFeePercent !== undefined && body.serviceFeePercent !== null && body.serviceFeePercent !== '';
+      const hasSpreadUpdate = body.priceSpreadVes !== undefined && body.priceSpreadVes !== null;
       const newTotalVes = hasVesUpdate ? Number(body.totalVes) : null;
 
       if (!cycleId) {
         return sendJson(res, 400, { ok: false, error: 'Falta el ID del ciclo a actualizar.' });
       }
-      if (!hasVesUpdate && !hasFeeUpdate) {
-        return sendJson(res, 400, { ok: false, error: 'Debes indicar un nuevo monto en Bs. o un nuevo porcentaje de comisión.' });
+      if (hasSpreadUpdate && authSession.role !== 'ADMIN') {
+        return sendJson(res, 403, { ok: false, error: 'Acción exclusiva del Administrador Supremo.' });
+      }
+      if (!hasVesUpdate && !hasFeeUpdate && !hasSpreadUpdate) {
+        return sendJson(res, 400, { ok: false, error: 'Debes indicar un nuevo monto en Bs., porcentaje de comisión o recargo en Bs./USDT.' });
       }
       if (hasVesUpdate && (!Number.isFinite(newTotalVes) || newTotalVes <= 0)) {
         return sendJson(res, 400, { ok: false, error: 'Ingresa un monto válido en Bs. mayor a 0.' });
+      }
+
+      const parsedSpreadUpdate = hasSpreadUpdate ? parseSpreadVesInput(body.priceSpreadVes) : null;
+      if (hasSpreadUpdate && parsedSpreadUpdate === null) {
+        return sendJson(res, 400, { ok: false, error: 'Ingresa un monto válido en Bs./USDT mayor o igual a 0 (ej: 0,50, 1, 2, 3).' });
       }
 
       const data = loadData();
@@ -2099,23 +2409,47 @@ const server = http.createServer(async (req, res) => {
         : currentFeePercent;
       const targetFeeRate = targetFeePercent / 100;
 
-      // Caso A: Solo se cambió el porcentaje de comisión de servicio (0.425%, 0.325% o 0.2%)
-      if (!hasVesUpdate && hasFeeUpdate) {
-        const recalculated = recalculateCycleWithFee(targetCycle, targetFeePercent);
+      // Caso A: Se cambió el % de comisión y/o el recargo manual (+Bs/USDT) sin cambiar VES Pagados
+      if (!hasVesUpdate && (hasFeeUpdate || hasSpreadUpdate)) {
+        const recalculated = recalculateCycleWithFee(
+          targetCycle,
+          targetFeePercent,
+          hasSpreadUpdate ? parsedSpreadUpdate : undefined
+        );
         recalculated.updatedAt = Date.now();
         ws.cycleHistory[targetIdx] = recalculated;
         saveData(data);
 
+        const isSuperAdmin = authSession.role === 'ADMIN';
+        const msg = hasSpreadUpdate
+          ? (parsedSpreadUpdate > 0
+              ? `Recargo de +Bs. ${parsedSpreadUpdate.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/USDT aplicado a cada compra y factura recalculada correctamente.`
+              : `Recargo extra en Bs./USDT eliminado; la factura volvió a las tasas reales de Binance.`)
+          : `Comisión de servicio actualizada a ${targetFeePercent}% y factura recalculada correctamente.`;
+
         return sendJson(res, 200, {
           ok: true,
-          message: `Comisión de servicio actualizada a ${targetFeePercent}% y factura recalculada correctamente.`,
-          updatedCycle: recalculated,
-          cycleHistory: ws.cycleHistory
+          message: msg,
+          updatedCycle: isSuperAdmin ? recalculated : sanitizeCycleForExternal(recalculated),
+          cycleHistory: isSuperAdmin
+            ? ws.cycleHistory
+            : (ws.cycleHistory || []).map(sanitizeCycleForExternal)
         });
+      }
+
+      if (hasSpreadUpdate) {
+        targetCycle = recalculateCycleWithFee(targetCycle, targetFeePercent, parsedSpreadUpdate);
       }
 
       const prevSummary = targetCycle.summary || {};
       const prevOrders = Array.isArray(targetCycle.orders) ? targetCycle.orders : [];
+      const cycleSpread = hasSpreadUpdate
+        ? parsedSpreadUpdate
+        : (Number(
+            targetCycle.priceSpreadVes !== undefined
+              ? targetCycle.priceSpreadVes
+              : (prevSummary.priceSpreadVes !== undefined ? prevSummary.priceSpreadVes : 0)
+          ) || 0);
 
       // 1) Restaurar órdenes si alguna había sido recortada (isCappedToTarget)
       const uncappedOrders = prevOrders.map((o) => {
@@ -2126,6 +2460,10 @@ const server = http.createServer(async (req, res) => {
           const net = Math.max(0, amt - comm);
           const uPrice = Number(o.unitPrice || prevSummary.avgRateGross || 0);
           const myComm = net * targetFeeRate;
+          const restoredRealAmt = Number(o.realAmountUsdt !== undefined ? o.realAmountUsdt : o.amountUsdt || 0) * restoreRatio;
+          const restoredRealNet = Number(o.realNetUsdt !== undefined ? o.realNetUsdt : o.netUsdt || 0) * restoreRatio;
+          const restoredSpreadUsdt = Number(o.spreadProfitUsdt || 0) * restoreRatio;
+          const restoredSpreadVes = Number(o.spreadProfitVes || 0) * restoreRatio;
           return {
             ...o,
             totalVes: Number(o.originalTotalVes),
@@ -2133,6 +2471,10 @@ const server = http.createServer(async (req, res) => {
             commissionUsdt: comm,
             commissionVes: comm * uPrice,
             netUsdt: net,
+            realAmountUsdt: restoredRealAmt,
+            realNetUsdt: restoredRealNet,
+            spreadProfitUsdt: restoredSpreadUsdt,
+            spreadProfitVes: restoredSpreadVes,
             clientFeeUsdt: myComm,
             clientFeeVes: myComm * uPrice,
             myCommissionUsdt: myComm,
@@ -2166,7 +2508,7 @@ const server = http.createServer(async (req, res) => {
             if (o && o.orderNumber) byNo.set(String(o.orderNumber), o);
           }
           for (const raw of rawList) {
-            const norm = normalizeOrder(raw, targetFeePercent);
+            const norm = normalizeOrder(raw, targetFeePercent, cycleSpread);
             if (!norm.payMethodName || norm.payMethodName === 'No especificado') {
               const cachedMethod = data.orderPayMethodCache && data.orderPayMethodCache[norm.orderNumber];
               if (cachedMethod) norm.payMethodName = cachedMethod;
@@ -2191,7 +2533,8 @@ const server = http.createServer(async (req, res) => {
         includePaidPending: true,
         preExistingCompletedIds: targetCycle.preExistingCompletedIds || [],
         targetVes: newTotalVes,
-        serviceFeePercent: targetFeePercent
+        serviceFeePercent: targetFeePercent,
+        priceSpreadVes: cycleSpread
       });
 
       // Si las órdenes candidato eran las ya guardadas en el ciclo pero tenían marcas de tiempo fuera de ventana,
@@ -2206,7 +2549,8 @@ const server = http.createServer(async (req, res) => {
           includePaidPending: true,
           preExistingCompletedIds: [],
           targetVes: newTotalVes,
-          serviceFeePercent: targetFeePercent
+          serviceFeePercent: targetFeePercent,
+          priceSpreadVes: cycleSpread
         });
       }
 
@@ -2236,6 +2580,10 @@ const server = http.createServer(async (req, res) => {
             const scaledComm = Number(o.commissionUsdt || 0) * scale;
             const scaledNet = Math.max(0, scaledAmt - scaledComm);
             const scaledMyComm = scaledNet * targetFeeRate;
+            const scaledRealAmt = Number(o.realAmountUsdt !== undefined ? o.realAmountUsdt : o.amountUsdt || 0) * scale;
+            const scaledRealNet = Number(o.realNetUsdt !== undefined ? o.realNetUsdt : o.netUsdt || 0) * scale;
+            const scaledSpreadUsdt = Number(o.spreadProfitUsdt || 0) * scale;
+            const scaledSpreadVes = Number(o.spreadProfitVes || 0) * scale;
             return {
               ...o,
               totalVes: scaledVes,
@@ -2243,6 +2591,10 @@ const server = http.createServer(async (req, res) => {
               commissionUsdt: scaledComm,
               commissionVes: scaledComm * uPrice,
               netUsdt: scaledNet,
+              realAmountUsdt: scaledRealAmt,
+              realNetUsdt: scaledRealNet,
+              spreadProfitUsdt: scaledSpreadUsdt,
+              spreadProfitVes: scaledSpreadVes,
               clientFeeUsdt: scaledMyComm,
               clientFeeVes: scaledMyComm * uPrice,
               myCommissionUsdt: scaledMyComm,
@@ -2252,22 +2604,53 @@ const server = http.createServer(async (req, res) => {
           });
         }
 
-        const totalUsdtGross = avgRateGross > 0 ? newTotalVes / avgRateGross : 0;
-        const totalCommissionUsdt = totalUsdtGross * commRate;
-        const totalCommissionVes = totalCommissionUsdt * avgRateGross;
-        const totalUsdtNet = Math.max(0, totalUsdtGross - totalCommissionUsdt);
+        const totalUsdtGross = finalOrders.length > 0
+          ? finalOrders.reduce((acc, o) => acc + Number(o.amountUsdt || 0), 0)
+          : (avgRateGross > 0 ? newTotalVes / avgRateGross : 0);
+        const totalCommissionUsdt = finalOrders.length > 0
+          ? finalOrders.reduce((acc, o) => acc + Number(o.commissionUsdt || 0), 0)
+          : (totalUsdtGross * commRate);
+        const totalCommissionVes = finalOrders.length > 0
+          ? finalOrders.reduce((acc, o) => acc + Number(o.commissionVes || 0), 0)
+          : (totalCommissionUsdt * avgRateGross);
+        const totalUsdtNet = finalOrders.length > 0
+          ? finalOrders.reduce((acc, o) => acc + Number(o.netUsdt || 0), 0)
+          : Math.max(0, totalUsdtGross - totalCommissionUsdt);
+        const recalcAvgRateGross = totalUsdtGross > 0 ? newTotalVes / totalUsdtGross : avgRateGross;
         const avgRateNet = totalUsdtNet > 0 ? newTotalVes / totalUsdtNet : 0;
         const totalMyCommissionUsdt = totalUsdtNet * targetFeeRate;
-        const totalMyCommissionVes = totalMyCommissionUsdt * avgRateGross;
+        const totalMyCommissionVes = totalMyCommissionUsdt * recalcAvgRateGross;
         const totalClientFeeUsdt = totalMyCommissionUsdt;
         const totalClientFeeVes = totalMyCommissionVes;
         const totalClientUsdt = Math.max(0, totalUsdtNet - totalMyCommissionUsdt);
         const avgRateClient = totalClientUsdt > 0 ? newTotalVes / totalClientUsdt : 0;
 
+        let totalSpreadProfitUsdt = 0;
+        let totalSpreadProfitVes = 0;
+        let totalRealUsdtGross = totalUsdtGross;
+        let totalRealUsdtNet = totalUsdtNet;
+        if (cycleSpread > 0) {
+          if (finalOrders.length > 0 && finalOrders.some((o) => o && o.spreadProfitUsdt !== undefined)) {
+            totalSpreadProfitUsdt = finalOrders.reduce((acc, o) => acc + Number(o.spreadProfitUsdt || 0), 0);
+            totalSpreadProfitVes = finalOrders.reduce((acc, o) => acc + Number(o.spreadProfitVes || 0), 0);
+            totalRealUsdtGross = finalOrders.reduce((acc, o) => acc + Number(o.realAmountUsdt !== undefined ? o.realAmountUsdt : (o.amountUsdt || 0)), 0);
+            totalRealUsdtNet = finalOrders.reduce((acc, o) => acc + Number(o.realNetUsdt !== undefined ? o.realNetUsdt : (o.netUsdt || 0)), 0);
+          } else if (recalcAvgRateGross > cycleSpread) {
+            const realRate = recalcAvgRateGross - cycleSpread;
+            totalRealUsdtGross = newTotalVes / realRate;
+            totalRealUsdtNet = Math.max(0, totalRealUsdtGross - totalCommissionUsdt);
+            totalSpreadProfitUsdt = Math.max(0, totalRealUsdtNet - totalUsdtNet);
+            totalSpreadProfitVes = totalSpreadProfitUsdt * realRate;
+          }
+        }
+        const totalRealProfitUsdt = totalMyCommissionUsdt + totalSpreadProfitUsdt;
+        const totalRealProfitVes = totalMyCommissionVes + totalSpreadProfitVes;
+
         finalSummary = {
           ...prevSummary,
           ...finalSummary,
           serviceFeePercent: targetFeePercent,
+          priceSpreadVes: cycleSpread,
           orderCount: finalOrders.length,
           completedCount: finalOrders.filter((o) => o.isCompleted).length,
           paidPendingCount: finalOrders.filter((o) => !o.isCompleted).length,
@@ -2281,7 +2664,13 @@ const server = http.createServer(async (req, res) => {
           totalMyCommissionUsdt,
           totalMyCommissionVes,
           totalClientUsdt,
-          avgRateGross,
+          totalRealUsdtGross,
+          totalRealUsdtNet,
+          totalSpreadProfitUsdt,
+          totalSpreadProfitVes,
+          totalRealProfitUsdt,
+          totalRealProfitVes,
+          avgRateGross: recalcAvgRateGross,
           avgRateNet,
           avgRateClient,
           targetVes: newTotalVes,
@@ -2290,19 +2679,23 @@ const server = http.createServer(async (req, res) => {
       }
 
       targetCycle.serviceFeePercent = targetFeePercent;
+      if (cycleSpread > 0) targetCycle.priceSpreadVes = cycleSpread;
       targetCycle.targetVes = newTotalVes;
-      targetCycle.summary = { ...finalSummary, serviceFeePercent: targetFeePercent };
+      targetCycle.summary = { ...finalSummary, serviceFeePercent: targetFeePercent, priceSpreadVes: cycleSpread };
       targetCycle.orders = finalOrders;
       targetCycle.updatedAt = Date.now();
       ws.cycleHistory[targetIdx] = targetCycle;
 
       saveData(data);
 
+      const isSuperAdmin = authSession.role === 'ADMIN';
       return sendJson(res, 200, {
         ok: true,
         message: `VES Pagados actualizado a Bs. ${newTotalVes.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${targetFeePercent}%) y ciclo recalculado correctamente.`,
-        updatedCycle: targetCycle,
-        cycleHistory: ws.cycleHistory
+        updatedCycle: isSuperAdmin ? targetCycle : sanitizeCycleForExternal(targetCycle),
+        cycleHistory: isSuperAdmin
+          ? ws.cycleHistory
+          : (ws.cycleHistory || []).map(sanitizeCycleForExternal)
       });
     }
 
@@ -2360,6 +2753,10 @@ const server = http.createServer(async (req, res) => {
           const sumComm = Number(prev.commissionUsdt || 0) + Number(rawOrder.commissionUsdt || 0);
           const sumCommVes = Number(prev.commissionVes || 0) + Number(rawOrder.commissionVes || 0);
           const sumNet = Math.max(0, sumAmt - sumComm);
+          const sumRealAmt = Number(prev.realAmountUsdt !== undefined ? prev.realAmountUsdt : (prev.amountUsdt || 0)) + Number(rawOrder.realAmountUsdt !== undefined ? rawOrder.realAmountUsdt : (rawOrder.amountUsdt || 0));
+          const sumRealNet = Number(prev.realNetUsdt !== undefined ? prev.realNetUsdt : (prev.netUsdt || 0)) + Number(rawOrder.realNetUsdt !== undefined ? rawOrder.realNetUsdt : (rawOrder.netUsdt || 0));
+          const sumSpreadUsdt = Number(prev.spreadProfitUsdt || 0) + Number(rawOrder.spreadProfitUsdt || 0);
+          const sumSpreadVes = Number(prev.spreadProfitVes || 0) + Number(rawOrder.spreadProfitVes || 0);
           const origVes = Number(prev.originalTotalVes || rawOrder.originalTotalVes || 0);
           const stillCapped = origVes > 0 && sumVes < origVes - 0.01;
           prev.totalVes = sumVes;
@@ -2367,6 +2764,10 @@ const server = http.createServer(async (req, res) => {
           prev.commissionUsdt = sumComm;
           prev.commissionVes = sumCommVes;
           prev.netUsdt = sumNet;
+          prev.realAmountUsdt = sumRealAmt;
+          prev.realNetUsdt = sumRealNet;
+          prev.spreadProfitUsdt = sumSpreadUsdt;
+          prev.spreadProfitVes = sumSpreadVes;
           prev.isCappedToTarget = stillCapped;
           if (!stillCapped) delete prev.originalTotalVes;
         } else {
@@ -2406,6 +2807,17 @@ const server = http.createServer(async (req, res) => {
         ? Math.max(0, totalUsdtGross - totalCommissionUsdt)
         : (Number(s1.totalUsdtNet || 0) + Number(s2.totalUsdtNet || 0));
 
+      const totalSpreadProfitUsdt = Number(s1.totalSpreadProfitUsdt || 0) + Number(s2.totalSpreadProfitUsdt || 0);
+      const totalSpreadProfitVes = Number(s1.totalSpreadProfitVes || 0) + Number(s2.totalSpreadProfitVes || 0);
+      const totalRealUsdtGross = Number(s1.totalRealUsdtGross !== undefined ? s1.totalRealUsdtGross : (s1.totalUsdtGross || 0)) +
+        Number(s2.totalRealUsdtGross !== undefined ? s2.totalRealUsdtGross : (s2.totalUsdtGross || 0));
+      const totalRealUsdtNet = Number(s1.totalRealUsdtNet !== undefined ? s1.totalRealUsdtNet : (s1.totalUsdtNet || 0)) +
+        Number(s2.totalRealUsdtNet !== undefined ? s2.totalRealUsdtNet : (s2.totalUsdtNet || 0));
+      const mergedSpreadVes = Math.max(
+        Number(c1.priceSpreadVes !== undefined ? c1.priceSpreadVes : (s1.priceSpreadVes || 0)),
+        Number(c2.priceSpreadVes !== undefined ? c2.priceSpreadVes : (s2.priceSpreadVes || 0))
+      );
+
       const avgRateGross = totalUsdtGross > 0 ? totalVes / totalUsdtGross : 0;
       const avgRateNet = totalUsdtNet > 0 ? totalVes / totalUsdtNet : 0;
       const totalMyCommissionUsdt = totalUsdtNet * feeRate;
@@ -2414,6 +2826,8 @@ const server = http.createServer(async (req, res) => {
       const totalClientFeeVes = totalMyCommissionVes;
       const totalClientUsdt = Math.max(0, totalUsdtNet - totalMyCommissionUsdt);
       const avgRateClient = totalClientUsdt > 0 ? totalVes / totalClientUsdt : 0;
+      const totalRealProfitUsdt = totalMyCommissionUsdt + totalSpreadProfitUsdt;
+      const totalRealProfitVes = totalMyCommissionVes + totalSpreadProfitVes;
 
       const orderCount = mergedOrders.length > 0
         ? mergedOrders.length
@@ -2474,6 +2888,7 @@ const server = http.createServer(async (req, res) => {
         operatorId: c1.operatorId || myOpId,
         operatorName: c1.operatorName || myOpName,
         serviceFeePercent: feePercent,
+        ...(mergedSpreadVes > 0 ? { priceSpreadVes: mergedSpreadVes } : {}),
         targetVes: totalVes > 0 ? totalVes : null,
         startTime,
         endTime,
@@ -2483,6 +2898,7 @@ const server = http.createServer(async (req, res) => {
         updatedAt: nowMs,
         summary: {
           serviceFeePercent: feePercent,
+          priceSpreadVes: mergedSpreadVes,
           orderCount,
           completedCount,
           paidPendingCount,
@@ -2497,6 +2913,12 @@ const server = http.createServer(async (req, res) => {
           totalMyCommissionUsdt,
           totalMyCommissionVes,
           totalClientUsdt,
+          totalRealUsdtGross,
+          totalRealUsdtNet,
+          totalSpreadProfitUsdt,
+          totalSpreadProfitVes,
+          totalRealProfitUsdt,
+          totalRealProfitVes,
           avgRateGross,
           avgRateNet,
           avgRateClient,
@@ -2520,11 +2942,14 @@ const server = http.createServer(async (req, res) => {
 
       saveData(data);
 
+      const isSuperAdmin = authSession.role === 'ADMIN';
       return sendJson(res, 200, {
         ok: true,
         message: `Facturas fusionadas correctamente en "${mergedName}" (Bs. ${totalVes.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} • Comisión ${feePercent}%).`,
-        mergedCycle,
-        cycleHistory: ws.cycleHistory
+        mergedCycle: isSuperAdmin ? mergedCycle : sanitizeCycleForExternal(mergedCycle),
+        cycleHistory: isSuperAdmin
+          ? ws.cycleHistory
+          : (ws.cycleHistory || []).map(sanitizeCycleForExternal)
       });
     }
 
@@ -2562,7 +2987,7 @@ const server = http.createServer(async (req, res) => {
             if (cStart < minFetchStart) minFetchStart = cStart;
           }
 
-          let normalizedOrders = [];
+          let rawOrdersWithMethod = [];
           let opSyncError = null;
 
           if (opApiKey && opSecretKey) {
@@ -2575,20 +3000,23 @@ const server = http.createServer(async (req, res) => {
               });
 
               for (const raw of rawOrders) {
-                const norm = normalizeOrder(raw);
+                const statusRaw = String(raw.orderStatus || '').toUpperCase();
+                const isCompOrPaid = statusRaw === 'COMPLETED' || statusRaw === '4' || statusRaw === 'BUYER_PAYED' || statusRaw === '2' || statusRaw === 'TRADING' || statusRaw === '1';
+                const cTime = Number(raw.createTime || 0);
+                let patchedRaw = raw;
                 if (
-                  (norm.isCompleted || norm.isBuyerPayed) &&
-                  norm.createTime >= minFetchStart &&
-                  norm.createTime <= syncedNow + 120000 &&
+                  isCompOrPaid &&
+                  cTime >= minFetchStart &&
+                  cTime <= syncedNow + 120000 &&
                   (!raw.payMethodName || String(raw.payMethodName).trim() === '')
                 ) {
-                  const resolvedMethod = await fetchOrderPayMethodDetail(norm.orderNumber, opApiKey, opSecretKey, data.orderPayMethodCache);
+                  const resolvedMethod = await fetchOrderPayMethodDetail(String(raw.orderNumber || ''), opApiKey, opSecretKey, data.orderPayMethodCache);
                   if (resolvedMethod) {
-                    norm.payMethodName = resolvedMethod;
+                    patchedRaw = { ...raw, payMethodName: resolvedMethod };
                     dataChanged = true;
                   }
                 }
-                normalizedOrders.push(norm);
+                rawOrdersWithMethod.push(patchedRaw);
               }
             } catch (err) {
               opSyncError = err.message || 'Error consultando Binance del comerciante';
@@ -2602,7 +3030,11 @@ const server = http.createServer(async (req, res) => {
               cycle.serviceFeePercent,
               op.ws.config && op.ws.config.serviceFeePercent
             );
-            const built = buildOrderSummary(normalizedOrders, {
+            const cycleSpread = op.id === 'ADMIN'
+              ? Math.max(0, Number(cycle.priceSpreadVes || 0))
+              : 0;
+            const normalizedForCycle = rawOrdersWithMethod.map((raw) => normalizeOrder(raw, cycleFee, cycleSpread));
+            const built = buildOrderSummary(normalizedForCycle, {
               startTime: cycle.startTime,
               endTime: syncedNow,
               payMethodFilter: cycle.payMethod || bankKey,
@@ -2611,12 +3043,13 @@ const server = http.createServer(async (req, res) => {
               includePaidPending,
               preExistingCompletedIds: cycle.preExistingCompletedIds || [],
               targetVes: cycle.targetVes || null,
-              serviceFeePercent: cycleFee
+              serviceFeePercent: cycleFee,
+              priceSpreadVes: cycleSpread
             });
 
             const entryKey = `${op.id}::${bankKey}`;
             syncedDataByKey[entryKey] = {
-              built,
+              built: sanitizeOrderSummaryForExternal(built),
               syncError: opSyncError
             };
 
@@ -2633,6 +3066,7 @@ const server = http.createServer(async (req, res) => {
                 operatorId: cycle.operatorId || op.id,
                 operatorName: cycle.operatorName || op.name,
                 serviceFeePercent: cycleFee,
+                ...(cycleSpread > 0 ? { priceSpreadVes: cycleSpread } : {}),
                 endTime: syncedNow,
                 autoCompleted: true,
                 summary: built.summary,
@@ -2640,7 +3074,7 @@ const server = http.createServer(async (req, res) => {
               };
               op.ws.cycleHistory.unshift(finishedCycle);
               op.ws.activeCycles[bankKey] = null;
-              autoCompletedCycles.push(finishedCycle);
+              autoCompletedCycles.push(sanitizeCycleForExternal(finishedCycle));
               dataChanged = true;
             }
           }
@@ -2650,7 +3084,7 @@ const server = http.createServer(async (req, res) => {
           saveData(data);
         }
 
-        // Construir respuesta final de cliente con TODOS los ciclos activos independientes y todo su historial
+        // Construir respuesta final de cliente con TODOS los ciclos activos independientes y todo su historial (sanitizados sin datos internos)
         const clientActiveCyclesList = [];
         const finalActiveCycles = { 'Banesco': null, 'Banco de Venezuela': null };
         const finalCyclesData = {};
@@ -2665,12 +3099,12 @@ const server = http.createServer(async (req, res) => {
                 ac.serviceFeePercent,
                 op.ws.config && op.ws.config.serviceFeePercent
               );
-              const enrichedCycle = {
+              const enrichedCycle = sanitizeCycleForExternal({
                 ...ac,
                 operatorId: op.id,
                 operatorName: op.name,
                 serviceFeePercent: cycleFee
-              };
+              });
               const entrySync = syncedDataByKey[entryKey] || { built: null, syncError: null };
               clientActiveCyclesList.push({
                 key: entryKey,
@@ -2690,11 +3124,11 @@ const server = http.createServer(async (req, res) => {
 
           for (const hc of op.ws.cycleHistory || []) {
             if (cycleBelongsToClient(hc, authSession, op.merchantId)) {
-              finalHistory.push({
+              finalHistory.push(sanitizeCycleForExternal({
                 ...hc,
                 operatorId: hc.operatorId || op.id,
                 operatorName: hc.operatorName || op.name
-              });
+              }));
             }
           }
         }
@@ -2751,23 +3185,26 @@ const server = http.createServer(async (req, res) => {
       });
 
       let cacheUpdated = false;
-      const normalizedOrders = [];
+      const rawOrdersWithMethod = [];
 
       for (const raw of rawOrders) {
-        const norm = normalizeOrder(raw, ws.config.serviceFeePercent || 0.425);
+        const statusRaw = String(raw.orderStatus || '').toUpperCase();
+        const isCompOrPaid = statusRaw === 'COMPLETED' || statusRaw === '4' || statusRaw === 'BUYER_PAYED' || statusRaw === '2' || statusRaw === 'TRADING' || statusRaw === '1';
+        const cTime = Number(raw.createTime || 0);
+        let patchedRaw = raw;
         if (
-          (norm.isCompleted || norm.isBuyerPayed) &&
-          norm.createTime >= minFetchStart &&
-          norm.createTime <= syncedNow + 120000 &&
+          isCompOrPaid &&
+          cTime >= minFetchStart &&
+          cTime <= syncedNow + 120000 &&
           (!raw.payMethodName || String(raw.payMethodName).trim() === '')
         ) {
-          const resolvedMethod = await fetchOrderPayMethodDetail(norm.orderNumber, apiKey, secretKey, data.orderPayMethodCache);
+          const resolvedMethod = await fetchOrderPayMethodDetail(String(raw.orderNumber || ''), apiKey, secretKey, data.orderPayMethodCache);
           if (resolvedMethod) {
-            norm.payMethodName = resolvedMethod;
+            patchedRaw = { ...raw, payMethodName: resolvedMethod };
             cacheUpdated = true;
           }
         }
-        normalizedOrders.push(norm);
+        rawOrdersWithMethod.push(patchedRaw);
       }
 
       const cyclesData = {};
@@ -2778,7 +3215,11 @@ const server = http.createServer(async (req, res) => {
           cycle.serviceFeePercent,
           ws.config.serviceFeePercent || 0.425
         );
-        const built = buildOrderSummary(normalizedOrders, {
+        const cycleSpread = authSession.role === 'ADMIN'
+          ? Math.max(0, Number(cycle.priceSpreadVes || 0))
+          : 0;
+        const normalizedForCycle = rawOrdersWithMethod.map((raw) => normalizeOrder(raw, cycleFee, cycleSpread));
+        const built = buildOrderSummary(normalizedForCycle, {
           startTime: cycle.startTime,
           endTime: syncedNow,
           payMethodFilter: cycle.payMethod || bankKey,
@@ -2787,9 +3228,10 @@ const server = http.createServer(async (req, res) => {
           includePaidPending,
           preExistingCompletedIds: cycle.preExistingCompletedIds || [],
           targetVes: cycle.targetVes || null,
-          serviceFeePercent: cycleFee
+          serviceFeePercent: cycleFee,
+          priceSpreadVes: cycleSpread
         });
-        cyclesData[bankKey] = built;
+        cyclesData[bankKey] = authSession.role === 'ADMIN' ? built : sanitizeOrderSummaryForExternal(built);
 
         // Si ya se compró el 100% de los Bs. asignados al cliente con órdenes completadas,
         // finalizar y guardar el ciclo automáticamente tanto para el cliente como para el comerciante.
@@ -2805,6 +3247,7 @@ const server = http.createServer(async (req, res) => {
             operatorId: cycle.operatorId || myOpId,
             operatorName: cycle.operatorName || myOpName,
             serviceFeePercent: cycleFee,
+            ...(cycleSpread > 0 ? { priceSpreadVes: cycleSpread } : {}),
             endTime: syncedNow,
             autoCompleted: true,
             summary: built.summary,
@@ -2812,7 +3255,7 @@ const server = http.createServer(async (req, res) => {
           };
           ws.cycleHistory.unshift(finishedCycle);
           ws.activeCycles[bankKey] = null;
-          autoCompletedCycles.push(finishedCycle);
+          autoCompletedCycles.push(authSession.role === 'ADMIN' ? finishedCycle : sanitizeCycleForExternal(finishedCycle));
           cacheUpdated = true;
         }
       }
@@ -2821,12 +3264,20 @@ const server = http.createServer(async (req, res) => {
         saveData(data);
       }
 
+      const isSuperAdmin = authSession.role === 'ADMIN';
       return sendJson(res, 200, {
         ok: true,
         pingMs: lastBinancePingMs,
         fundingBalance,
-        activeCycles: ws.activeCycles,
-        cycleHistory: ws.cycleHistory,
+        activeCycles: isSuperAdmin
+          ? ws.activeCycles
+          : {
+              'Banesco': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banesco']),
+              'Banco de Venezuela': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banco de Venezuela'])
+            },
+        cycleHistory: isSuperAdmin
+          ? ws.cycleHistory
+          : (ws.cycleHistory || []).map(sanitizeCycleForExternal),
         autoCompletedCycles,
         cyclesData
       });
@@ -2838,6 +3289,9 @@ const server = http.createServer(async (req, res) => {
       const ws = getWorkspace(data, authSession);
       const { apiKey, secretKey } = ws.config;
       const defaultFee = normalizeServiceFeePercent(ws.config.serviceFeePercent, 0.425);
+      const opSpreadVes = authSession.role === 'ADMIN'
+        ? (parseSpreadVesInput(parsedUrl.searchParams.get('priceSpreadVes')) || 0)
+        : 0;
 
       const syncedNow = await getSyncedTimestamp();
       const startTime = Number(parsedUrl.searchParams.get('startTime') || (syncedNow - 24 * 60 * 60 * 1000));
@@ -2857,7 +3311,7 @@ const server = http.createServer(async (req, res) => {
       const normalizedOrders = [];
 
       for (const raw of rawOrders) {
-        const norm = normalizeOrder(raw, defaultFee);
+        const norm = normalizeOrder(raw, defaultFee, opSpreadVes);
         if (
           (norm.isCompleted || norm.isBuyerPayed) &&
           norm.createTime >= startTime &&
@@ -2885,12 +3339,13 @@ const server = http.createServer(async (req, res) => {
         fiatFilter: fiat,
         includePaidPending,
         preExistingCompletedIds: [],
-        serviceFeePercent: defaultFee
+        serviceFeePercent: defaultFee,
+        priceSpreadVes: opSpreadVes
       });
 
       return sendJson(res, 200, {
         ok: true,
-        ...result
+        ...(authSession.role === 'ADMIN' ? result : sanitizeOrderSummaryForExternal(result))
       });
     }
 

@@ -153,6 +153,26 @@ function parseFlexibleVesAmount(rawStr) {
   return Number.isFinite(num) && num > 0 ? num : 0;
 }
 
+function parseSpreadVesInput(rawStr) {
+  const trimmed = String(rawStr === undefined || rawStr === null ? '' : rawStr).trim();
+  if (trimmed === '') return 0;
+  const cleaned = trimmed.replace(/[^\d.,-]/g, '');
+  if (!cleaned || cleaned.includes('-')) return null;
+  let normalized = cleaned;
+  if (cleaned.includes('.') && cleaned.includes(',')) {
+    if (cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.')) {
+      normalized = cleaned.replace(/\./g, '').replace(',', '.');
+    } else {
+      normalized = cleaned.replace(/,/g, '');
+    }
+  } else if (cleaned.includes(',')) {
+    normalized = cleaned.replace(',', '.');
+  }
+  const num = Number(normalized);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.round(num * 10000) / 10000;
+}
+
 function initTimeSelectPickers() {
   const hourOpts = Array.from({ length: 12 }, (_, i) => {
     const val = String(i + 1).padStart(2, '0');
@@ -758,12 +778,24 @@ function setupEventListeners() {
       state.defaultServiceFeePercent
     );
     const customStartMs = getTimeSelectMs('cycleStart');
+    const spreadInput = document.getElementById('cycleSpreadVesInput');
+    let priceSpreadVes = 0;
+    if (state.userRole === 'ADMIN' && spreadInput && spreadInput.value.trim() !== '') {
+      const parsedSp = parseSpreadVesInput(spreadInput.value);
+      if (parsedSp === null) {
+        showAlert('⚠️ Ingresa un monto válido en +Bs/USDT (ej: 0,50, 1, 2, 3 o déjalo vacío).', 'info');
+        spreadInput.focus();
+        return;
+      }
+      priceSpreadVes = parsedSp;
+    }
     const payload = {
       clientId,
       payMethod,
       offsetMinutes: 0,
       serviceFeePercent,
       targetVes: targetVes > 0 ? targetVes : null,
+      ...(state.userRole === 'ADMIN' ? { priceSpreadVes } : {}),
       ...(customStartMs > 0 ? { startTime: customStartMs } : {})
     };
 
@@ -776,6 +808,7 @@ function setupEventListeners() {
         body: JSON.stringify(payload)
       });
       if (targetVesInput) targetVesInput.value = '';
+      if (spreadInput) spreadInput.value = '';
       setTimeSelectValuesFromMs('cycleStart', 0, true);
       if (res.serviceFeePercent !== undefined) {
         state.defaultServiceFeePercent = normalizeFeePercent(res.serviceFeePercent, state.defaultServiceFeePercent);
@@ -809,6 +842,7 @@ function setupEventListeners() {
         const targetInp = document.getElementById('editCycleTargetVesInput');
         const addInp = document.getElementById('addCycleExtraVesInput');
         const editFeeSel = document.getElementById('editCycleFeePercentSelect');
+        const editSpreadInp = document.getElementById('editCycleSpreadVesInput');
         if (targetInp) {
           targetInp.value = activeCycle.targetVes ? fmtVes.format(Number(activeCycle.targetVes)) : '';
         }
@@ -817,6 +851,10 @@ function setupEventListeners() {
         }
         if (editFeeSel) {
           editFeeSel.value = String(normalizeFeePercent(activeCycle.serviceFeePercent, state.defaultServiceFeePercent));
+        }
+        if (editSpreadInp) {
+          const curSp = Number(activeCycle.priceSpreadVes || 0);
+          editSpreadInp.value = curSp > 0 ? fmtVes.format(curSp) : '';
         }
         setTimeSelectValuesFromMs('editCycle', activeCycle.startTime, false);
         activeCycleEditBox.classList.remove('hidden');
@@ -856,6 +894,18 @@ function setupEventListeners() {
         ? normalizeFeePercent(editFeeSel.value, activeCycle.serviceFeePercent || state.defaultServiceFeePercent)
         : normalizeFeePercent(activeCycle.serviceFeePercent, state.defaultServiceFeePercent);
 
+      const editSpreadInp = document.getElementById('editCycleSpreadVesInput');
+      let editedSpreadVes;
+      if (state.userRole === 'ADMIN' && editSpreadInp) {
+        const parsedSp = parseSpreadVesInput(editSpreadInp.value);
+        if (parsedSp === null) {
+          showAlert('⚠️ Ingresa un valor válido en +Bs/USDT (ej: 0,50, 1, 2, 3 o 0 para quitarlo).', 'info');
+          editSpreadInp.focus();
+          return;
+        }
+        editedSpreadVes = parsedSp;
+      }
+
       const selectedStartMs = getTimeSelectMs('editCycle', activeCycle.startTime);
       let newStartMs = null;
       if (selectedStartMs > 0 && Math.abs(selectedStartMs - Number(activeCycle.startTime || 0)) >= 1000) {
@@ -872,6 +922,7 @@ function setupEventListeners() {
             payMethod: bank,
             targetVes: finalTargetVes > 0 ? finalTargetVes : null,
             serviceFeePercent: selectedFee,
+            ...(editedSpreadVes !== undefined ? { priceSpreadVes: editedSpreadVes } : {}),
             ...(newStartMs ? { startTime: newStartMs } : {})
           })
         });
@@ -1865,6 +1916,19 @@ function renderCycleControlCard() {
       feeTextEl.textContent = `${activeFee}%`;
     }
 
+    const spreadWrapEl = document.getElementById('activeCycleSpreadWrap');
+    const spreadTextEl = document.getElementById('activeCycleSpreadText');
+    if (spreadWrapEl && spreadTextEl) {
+      const activeSpread = state.userRole === 'ADMIN'
+        ? Number(activeCycle.priceSpreadVes !== undefined ? activeCycle.priceSpreadVes : ((bankData.summary && bankData.summary.priceSpreadVes) || 0))
+        : 0;
+      const showSp = state.userRole === 'ADMIN' && activeSpread > 0;
+      spreadWrapEl.classList.toggle('hidden', !showSp);
+      if (showSp) {
+        spreadTextEl.textContent = `🔒 +Bs. ${fmtVes.format(activeSpread)}/USDT`;
+      }
+    }
+
     const targetWrapEl = document.getElementById('activeCycleTargetWrap');
     const targetTextEl = document.getElementById('activeCycleTargetText');
     const targetProgEl = document.getElementById('activeCycleTargetProgress');
@@ -2011,9 +2075,10 @@ function getDisplayedData() {
 
 // Renderizar las 5 tarjetas de KPIs
 function renderKpis() {
-  const { bankName, bankLabel, serviceFeePercent, summary } = getDisplayedData();
+  const { bankName, bankLabel, isHistory, serviceFeePercent, summary } = getDisplayedData();
   const s = summary || {};
   const upperBank = String(bankName || state.selectedBank).toUpperCase();
+  const isSuperAdmin = state.userRole === 'ADMIN';
   const feePercent = normalizeFeePercent(
     s.serviceFeePercent !== undefined ? s.serviceFeePercent : serviceFeePercent,
     0.425
@@ -2075,6 +2140,44 @@ function renderKpis() {
   document.getElementById('kpiTotalCommissionVes').textContent = formatVes(totalCommissionVes);
   document.getElementById('kpiTotalMyCommissionUsdt').textContent = `${fmtCommUsdt.format(totalMyCommissionUsdt)} USDT`;
   document.getElementById('kpiTotalMyCommissionVes').textContent = formatVes(totalMyCommissionVes);
+
+  // Ganancia extra oculta (+Bs/USDT manual) — visible ÚNICAMENTE para el Admin Supremo cuando está activa (> 0)
+  const spreadDiv = document.getElementById('kpiSpreadDivider');
+  const spreadRow = document.getElementById('kpiSpreadRow');
+  if (spreadDiv && spreadRow) {
+    const spreadVesUnit = Number(s.priceSpreadVes || (activeCycle && activeCycle.priceSpreadVes) || 0);
+    const spreadProfitUsdt = Number(s.totalSpreadProfitUsdt || 0);
+    const spreadProfitVes = Number(s.totalSpreadProfitVes || 0);
+    const hasSpread = spreadVesUnit > 0 || spreadProfitUsdt > 0;
+    const showSpread = isSuperAdmin && hasSpread;
+
+    spreadDiv.classList.toggle('hidden', !showSpread);
+    spreadRow.classList.toggle('hidden', !showSpread);
+
+    if (showSpread) {
+      const realProfitUsdt = s.totalRealProfitUsdt !== undefined
+        ? Number(s.totalRealProfitUsdt)
+        : (totalMyCommissionUsdt + spreadProfitUsdt);
+      const realProfitVes = s.totalRealProfitVes !== undefined
+        ? Number(s.totalRealProfitVes)
+        : (totalMyCommissionVes + spreadProfitVes);
+
+      const spLabelEl = document.getElementById('kpiSpreadLabel');
+      const spUsdtEl = document.getElementById('kpiSpreadProfitUsdt');
+      const spVesEl = document.getElementById('kpiSpreadProfitVes');
+      const realUsdtEl = document.getElementById('kpiTotalRealProfitUsdt');
+      const realVesEl = document.getElementById('kpiTotalRealProfitVes');
+      if (spLabelEl) {
+        spLabelEl.textContent = spreadVesUnit > 0
+          ? `🔒 EXTRA (+${fmtVes.format(spreadVesUnit)} Bs/USDT)`
+          : `🔒 EXTRA (+Bs/USDT)`;
+      }
+      if (spUsdtEl) spUsdtEl.textContent = `+${fmtCommUsdt.format(spreadProfitUsdt)} USDT`;
+      if (spVesEl) spVesEl.textContent = formatVes(spreadProfitVes);
+      if (realUsdtEl) realUsdtEl.textContent = `${fmtCommUsdt.format(realProfitUsdt)} USDT`;
+      if (realVesEl) realVesEl.textContent = formatVes(realProfitVes);
+    }
+  }
 
   document.getElementById('kpiAvgRateGross').textContent = `${formatVes(avgRateGross)} / USDT`;
   document.getElementById('kpiAvgRateNet').textContent = formatVes(avgRateNet);
@@ -2195,6 +2298,19 @@ function renderHistoryTable() {
         ? Number(s.totalMyCommissionVes)
         : myCommUsdt * avgRate;
 
+      const isSuperAdmin = state.userRole === 'ADMIN';
+      const spreadUnitVes = isSuperAdmin ? Number(c.priceSpreadVes !== undefined ? c.priceSpreadVes : (s.priceSpreadVes || 0)) : 0;
+      const spreadUsdt = isSuperAdmin ? Number(s.totalSpreadProfitUsdt || 0) : 0;
+      const spreadVes = isSuperAdmin ? Number(s.totalSpreadProfitVes || 0) : 0;
+      const realProfitUsdt = myCommUsdt + spreadUsdt;
+      const realProfitVes = myCommVes + spreadVes;
+      const spreadBtnHtml = isSuperAdmin
+        ? `<br/><button type="button" class="btn-spread-inline ${spreadUnitVes > 0 ? 'has-spread' : ''}" onclick="editSavedCycleSpread('${escapeHtml(c.id)}')" title="Agregar o editar Bs. extra por USDT en cada compra de esta factura (Ej: 0,50, 1, 2, 3 o 0 para quitar)">🔒 ${spreadUnitVes > 0 ? `+${fmtVes.format(spreadUnitVes)} Bs ✏️` : '+Bs/USDT'}</button>`
+        : '';
+      const spreadHistoryHtml = (isSuperAdmin && spreadUsdt > 0)
+        ? `<br/><div class="spread-history-tag" title="Ganancia extra (+${fmtVes.format(spreadUnitVes)} Bs/USDT): +${fmtCommUsdt.format(spreadUsdt)} USDT (${formatVes(spreadVes)}) • Total real combinado: +${fmtCommUsdt.format(realProfitUsdt)} USDT (${formatVes(realProfitVes)})">+${fmtCommUsdt.format(spreadUsdt)} extra • Real: +${fmtCommUsdt.format(realProfitUsdt)} USDT</div>`
+        : '';
+
       const verBtn = anyActiveCycle
         ? `<button class="btn-chip btn-chip-disabled" disabled title="Hay un ciclo en curso. Finalízalo antes de ver ciclos anteriores en pantalla">🔒 En ciclo</button>`
         : `<button class="btn-chip" onclick="viewSavedCycle('${escapeHtml(c.id)}')">👁️ Ver</button>`;
@@ -2238,6 +2354,8 @@ function renderHistoryTable() {
             <strong>+${fmtCommUsdt.format(myCommUsdt)} USDT</strong>
             <br/><small class="text-muted">(${formatVes(myCommVes)})</small>
             ${feeControlHtml}
+            ${spreadBtnHtml}
+            ${spreadHistoryHtml}
           </td>
           <td class="text-right">${formatVes(s.avgRateGross)}</td>
           <td class="text-center">
@@ -2335,6 +2453,11 @@ function updateMergePreview() {
   const serviceComm = totalNet * feeRate;
   const clientUsdt = Math.max(0, totalNet - serviceComm);
   const totalOrders = Number(s1.orderCount || (c1.orders && c1.orders.length) || 0) + Number(s2.orderCount || (c2.orders && c2.orders.length) || 0);
+  const isSuperAdmin = state.userRole === 'ADMIN';
+  const totalSpreadUsdt = isSuperAdmin ? (Number(s1.totalSpreadProfitUsdt || 0) + Number(s2.totalSpreadProfitUsdt || 0)) : 0;
+  const spreadPreviewHtml = (isSuperAdmin && totalSpreadUsdt > 0)
+    ? `<div class="merge-preview-item" style="background:#ecfdf5; border-color:#6ee7b7;"><span style="color:#065f46;">🔒 Extra (+Bs) / Real</span><strong style="color:#047857;">+${fmtCommUsdt.format(totalSpreadUsdt)} / +${fmtCommUsdt.format(serviceComm + totalSpreadUsdt)} USDT</strong></div>`
+    : '';
 
   const differentClient = (c1.clientName || 'General').toLowerCase() !== (c2.clientName || 'General').toLowerCase();
   const warnHtml = differentClient
@@ -2351,6 +2474,7 @@ function updateMergePreview() {
       <div class="merge-preview-item"><span>Enviar al Cliente</span><strong style="color:#0369a1;">${formatUsdt(clientUsdt)}</strong></div>
       <div class="merge-preview-item"><span>Tasa Promedio</span><strong>${formatVes(avgRate)}</strong></div>
       <div class="merge-preview-item"><span>Órdenes Estimadas</span><strong>${totalOrders} órd.</strong></div>
+      ${spreadPreviewHtml}
     </div>
   `;
   previewBox.classList.remove('hidden');
@@ -2373,6 +2497,42 @@ window.changeSavedCycleFee = async function (cycleId, newFeeStr) {
   } catch (err) {
     renderHistoryTable();
     showAlert(`❌ Error actualizando % de comisión: ${err.message}`, 'error');
+  }
+};
+
+// Agregar o editar recargo manual en Bs./USDT a cada compra de una factura guardada (Exclusivo Admin Supremo)
+window.editSavedCycleSpread = async function (cycleId) {
+  if (state.userRole !== 'ADMIN') return;
+  const found = (state.cycleHistory || []).find((c) => c.id === cycleId);
+  if (!found) return;
+
+  const s = found.summary || {};
+  const curSpread = Number(found.priceSpreadVes !== undefined ? found.priceSpreadVes : (s.priceSpreadVes || 0));
+  const rawInput = prompt(
+    `🔒 Recargo extra en Bs. por USDT para la factura "${found.name}":\n\nEscribe cuántos Bs. sumar a la tasa de CADA compra (ej: 0,50, 1, 2, 3) o escribe 0 para volver a las tasas reales de Binance.\nSe recalcularán automáticamente todas las compras, USDT Comprados, Tasa Promedio, Comisión %, Factura y Excel:`,
+    curSpread > 0 ? fmtVes.format(curSpread) : '0,50'
+  );
+  if (rawInput === null) return;
+
+  const parsedSpread = parseSpreadVesInput(rawInput);
+  if (parsedSpread === null) {
+    showAlert('⚠️ Ingresa un monto válido en Bs. mayor o igual a 0 (ej: 0,50, 1, 2, 3 o 0).', 'info');
+    return;
+  }
+
+  try {
+    const res = await apiFetch('/api/cycle/history-update', {
+      method: 'POST',
+      body: JSON.stringify({ cycleId, priceSpreadVes: parsedSpread })
+    });
+    state.cycleHistory = res.cycleHistory || state.cycleHistory;
+    if (state.viewingHistoryCycle && state.viewingHistoryCycle.id === cycleId && res.updatedCycle) {
+      state.viewingHistoryCycle = res.updatedCycle;
+    }
+    renderAll();
+    showAlert(`✅ ${res.message || 'Factura recalculada correctamente.'}`, 'success');
+  } catch (err) {
+    showAlert(`❌ Error aplicando +Bs/USDT: ${err.message}`, 'error');
   }
 };
 
