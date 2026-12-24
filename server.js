@@ -13,6 +13,124 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const BINANCE_BASE_URL = process.env.BINANCE_BASE_URL || 'https://api.binance.com';
 
 const ALLOWED_SERVICE_FEES = [0.425, 0.325, 0.2];
+const liveMerchantSpreadCache = new Map();
+
+function buildMerchantsSummary(data) {
+  let grandSavedUsdt = 0;
+  let grandSavedVes = 0;
+  let grandLiveUsdt = 0;
+  let grandLiveVes = 0;
+  let grandSpreadCycles = 0;
+
+  const merchants = (data.merchants || []).map((m) => {
+    const history = Array.isArray(m.cycleHistory) ? m.cycleHistory : [];
+    // Evitar doble conteo si un comerciante fusionó 2 facturas conservando las originales
+    const mergedSourceIds = new Set();
+    for (const c of history) {
+      if (c && c.isMerged && Array.isArray(c.mergedFrom)) {
+        for (const srcId of c.mergedFrom) {
+          if (srcId) mergedSourceIds.add(srcId);
+        }
+      }
+    }
+
+    let spreadProfitUsdt = 0;
+    let spreadProfitVes = 0;
+    let spreadCycleCount = 0;
+    const spreadCycles = [];
+
+    for (const c of history) {
+      if (!c || mergedSourceIds.has(c.id)) continue;
+      const s = c.summary || {};
+      const spUsdt = Number(s.totalSpreadProfitUsdt || 0);
+      const spVes = Number(s.totalSpreadProfitVes || 0);
+      const spUnit = Number(c.priceSpreadVes !== undefined ? c.priceSpreadVes : (s.priceSpreadVes || 0));
+      if (spUsdt > 0 || spUnit > 0) {
+        spreadProfitUsdt += spUsdt;
+        spreadProfitVes += spVes;
+        spreadCycleCount += 1;
+        spreadCycles.push({
+          id: c.id,
+          name: c.name,
+          clientName: c.clientName || 'General',
+          payMethod: c.payMethod || 'Banesco',
+          endTime: c.endTime || c.startTime || 0,
+          totalVes: Number(s.totalVes || 0),
+          priceSpreadVes: spUnit,
+          spreadProfitUsdt: spUsdt,
+          spreadProfitVes: spVes,
+          isMerged: Boolean(c.isMerged)
+        });
+      }
+    }
+
+    let liveSpreadProfitUsdt = 0;
+    let liveSpreadProfitVes = 0;
+    const activeSpreadCycles = [];
+    for (const bankKey of ['Banesco', 'Banco de Venezuela']) {
+      const ac = m.activeCycles && m.activeCycles[bankKey];
+      const cacheKey = `${m.id}::${bankKey}`;
+      if (ac && Number(ac.priceSpreadVes || 0) > 0) {
+        const cached = liveMerchantSpreadCache.get(cacheKey);
+        const validCache = cached && cached.cycleId === ac.id;
+        const lUsdt = validCache ? Number(cached.spreadProfitUsdt || 0) : 0;
+        const lVes = validCache ? Number(cached.spreadProfitVes || 0) : 0;
+        liveSpreadProfitUsdt += lUsdt;
+        liveSpreadProfitVes += lVes;
+        activeSpreadCycles.push({
+          id: ac.id,
+          bank: bankKey,
+          clientName: ac.clientName || 'General',
+          priceSpreadVes: Number(ac.priceSpreadVes || 0),
+          spreadProfitUsdt: lUsdt,
+          spreadProfitVes: lVes
+        });
+      } else if (!ac) {
+        liveMerchantSpreadCache.delete(cacheKey);
+      }
+    }
+
+    grandSavedUsdt += spreadProfitUsdt;
+    grandSavedVes += spreadProfitVes;
+    grandLiveUsdt += liveSpreadProfitUsdt;
+    grandLiveVes += liveSpreadProfitVes;
+    grandSpreadCycles += spreadCycleCount;
+
+    return {
+      id: m.id,
+      name: m.name,
+      fullName: m.fullName || '',
+      email: m.email || '',
+      password: m.password,
+      createdAt: m.createdAt,
+      clientCount: (m.clients || []).length,
+      cycleCount: history.length,
+      hasApi: Boolean(m.config && m.config.apiKey && m.config.secretKey),
+      spreadProfitUsdt,
+      spreadProfitVes,
+      liveSpreadProfitUsdt,
+      liveSpreadProfitVes,
+      totalSpreadProfitUsdt: spreadProfitUsdt + liveSpreadProfitUsdt,
+      totalSpreadProfitVes: spreadProfitVes + liveSpreadProfitVes,
+      spreadCycleCount,
+      spreadCycles,
+      activeSpreadCycles
+    };
+  });
+
+  return {
+    merchants,
+    merchantsSpreadSummary: {
+      savedSpreadProfitUsdt: grandSavedUsdt,
+      savedSpreadProfitVes: grandSavedVes,
+      liveSpreadProfitUsdt: grandLiveUsdt,
+      liveSpreadProfitVes: grandLiveVes,
+      totalSpreadProfitUsdt: grandSavedUsdt + grandLiveUsdt,
+      totalSpreadProfitVes: grandSavedVes + grandLiveVes,
+      totalSpreadCycles: grandSpreadCycles
+    }
+  };
+}
 
 function parseSpreadVesInput(rawVal) {
   if (rawVal === undefined || rawVal === null) return 0;
@@ -1432,12 +1550,26 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && pathname === '/api/ping') {
       const pingMs = await measureBinancePing();
       let fundingBalance = null;
+      let merchants = undefined;
+      let merchantsSpreadSummary = undefined;
       if (authSession.role === 'ADMIN' || authSession.role === 'MERCHANT') {
         const data = loadData();
         const ws = getWorkspace(data, authSession);
         fundingBalance = await fetchFundingUsdtBalance(ws.config.apiKey, ws.config.secretKey);
+        if (authSession.role === 'ADMIN') {
+          const mInfo = buildMerchantsSummary(data);
+          merchants = mInfo.merchants;
+          merchantsSpreadSummary = mInfo.merchantsSpreadSummary;
+        }
       }
-      return sendJson(res, 200, { ok: true, pingMs, fundingBalance, role: authSession.role, userName: authSession.userName });
+      return sendJson(res, 200, {
+        ok: true,
+        pingMs,
+        fundingBalance,
+        role: authSession.role,
+        userName: authSession.userName,
+        ...(merchants !== undefined ? { merchants, merchantsSpreadSummary } : {})
+      });
     }
 
     // 1. Obtener estado general (diferenciado entre ADMIN, MERCHANT y CLIENTE)
@@ -1449,21 +1581,11 @@ const server = http.createServer(async (req, res) => {
 
       if (authSession.role === 'ADMIN' || authSession.role === 'MERCHANT') {
         const fundingBalance = await fetchFundingUsdtBalance(ws.config.apiKey, ws.config.secretKey);
-        const merchantsSummary = authSession.role === 'ADMIN'
-          ? (data.merchants || []).map((m) => ({
-              id: m.id,
-              name: m.name,
-              fullName: m.fullName || '',
-              email: m.email || '',
-              password: m.password,
-              createdAt: m.createdAt,
-              clientCount: (m.clients || []).length,
-              cycleCount: (m.cycleHistory || []).length,
-              hasApi: Boolean(m.config && m.config.apiKey && m.config.secretKey)
-            }))
-          : [];
-
         const isSuperAdmin = authSession.role === 'ADMIN';
+        const mInfo = isSuperAdmin
+          ? buildMerchantsSummary(data)
+          : { merchants: [], merchantsSpreadSummary: null };
+
         return sendJson(res, 200, {
           ok: true,
           role: authSession.role,
@@ -1480,20 +1602,14 @@ const server = http.createServer(async (req, res) => {
             secretKey: ws.config.secretKey || '',
             defaultPayMethod: ws.config.defaultPayMethod || 'Banesco',
             serviceFeePercent: normalizeServiceFeePercent(ws.config.serviceFeePercent, 0.425),
-            manualSpreadEnabled: isSuperAdmin
+            manualSpreadEnabled: true
           },
-          merchants: merchantsSummary,
+          merchants: mInfo.merchants,
+          merchantsSpreadSummary: mInfo.merchantsSpreadSummary,
           shareableOperators: getShareableOperatorsList(data, authSession),
           clients: getWorkspaceClients(data, authSession),
-          activeCycles: isSuperAdmin
-            ? ws.activeCycles
-            : {
-                'Banesco': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banesco']),
-                'Banco de Venezuela': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banco de Venezuela'])
-              },
-          cycleHistory: isSuperAdmin
-            ? ws.cycleHistory
-            : (ws.cycleHistory || []).map(sanitizeCycleForExternal)
+          activeCycles: ws.activeCycles,
+          cycleHistory: ws.cycleHistory
         });
       } else {
         // Vista exclusiva del Cliente: busca sus ciclos activos y cerrados a través de TODOS los operadores (Admin y Comerciantes que lo compartan)
@@ -1621,20 +1737,12 @@ const server = http.createServer(async (req, res) => {
       data.merchants.push(newMerchant);
       saveData(data);
 
+      const mInfo = buildMerchantsSummary(data);
       return sendJson(res, 200, {
         ok: true,
         message: `Comerciante "${name}" registrado correctamente.`,
-        merchants: data.merchants.map((m) => ({
-          id: m.id,
-          name: m.name,
-          fullName: m.fullName || '',
-          email: m.email || '',
-          password: m.password,
-          createdAt: m.createdAt,
-          clientCount: (m.clients || []).length,
-          cycleCount: (m.cycleHistory || []).length,
-          hasApi: Boolean(m.config && m.config.apiKey && m.config.secretKey)
-        }))
+        merchants: mInfo.merchants,
+        merchantsSpreadSummary: mInfo.merchantsSpreadSummary
       });
     }
 
@@ -1663,20 +1771,12 @@ const server = http.createServer(async (req, res) => {
       targetMerchant.updatedAt = Date.now();
       saveData(data);
 
+      const mInfo = buildMerchantsSummary(data);
       return sendJson(res, 200, {
         ok: true,
         message: `Clave del comerciante "${targetMerchant.name}" actualizada correctamente.`,
-        merchants: data.merchants.map((m) => ({
-          id: m.id,
-          name: m.name,
-          fullName: m.fullName || '',
-          email: m.email || '',
-          password: m.password,
-          createdAt: m.createdAt,
-          clientCount: (m.clients || []).length,
-          cycleCount: (m.cycleHistory || []).length,
-          hasApi: Boolean(m.config && m.config.apiKey && m.config.secretKey)
-        }))
+        merchants: mInfo.merchants,
+        merchantsSpreadSummary: mInfo.merchantsSpreadSummary
       });
     }
 
@@ -1686,21 +1786,15 @@ const server = http.createServer(async (req, res) => {
       const data = loadData();
       data.merchants = (data.merchants || []).filter((m) => m.id !== merchantId);
       data.deletedIds = Array.from(new Set([...(data.deletedIds || []), merchantId]));
+      liveMerchantSpreadCache.delete(`${merchantId}::Banesco`);
+      liveMerchantSpreadCache.delete(`${merchantId}::Banco de Venezuela`);
       saveData(data);
 
+      const mInfo = buildMerchantsSummary(data);
       return sendJson(res, 200, {
         ok: true,
-        merchants: data.merchants.map((m) => ({
-          id: m.id,
-          name: m.name,
-          fullName: m.fullName || '',
-          email: m.email || '',
-          password: m.password,
-          createdAt: m.createdAt,
-          clientCount: (m.clients || []).length,
-          cycleCount: (m.cycleHistory || []).length,
-          hasApi: Boolean(m.config && m.config.apiKey && m.config.secretKey)
-        }))
+        merchants: mInfo.merchants,
+        merchantsSpreadSummary: mInfo.merchantsSpreadSummary
       });
     }
 
@@ -2065,9 +2159,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      const parsedSpread = authSession.role === 'ADMIN'
-        ? parseSpreadVesInput(body.priceSpreadVes)
-        : 0;
+      const parsedSpread = parseSpreadVesInput(body.priceSpreadVes);
       if (parsedSpread === null) {
         return sendJson(res, 400, { ok: false, error: 'El recargo por USDT en Bs. debe ser un número válido mayor o igual a 0 (ej: 0,50, 1, 2, 3).' });
       }
@@ -2091,17 +2183,11 @@ const server = http.createServer(async (req, res) => {
       ws.activeCycles[payMethod] = newCycle;
       saveData(data);
 
-      const isSuperAdmin = authSession.role === 'ADMIN';
       return sendJson(res, 200, {
         ok: true,
         message: `Ciclo de ${payMethod} iniciado para ${clientName} (Comisión: ${serviceFeePercent}%).`,
-        activeCycle: isSuperAdmin ? newCycle : sanitizeCycleForExternal(newCycle),
-        activeCycles: isSuperAdmin
-          ? ws.activeCycles
-          : {
-              'Banesco': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banesco']),
-              'Banco de Venezuela': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banco de Venezuela'])
-            },
+        activeCycle: newCycle,
+        activeCycles: ws.activeCycles,
         serviceFeePercent
       });
     }
@@ -2136,13 +2222,16 @@ const server = http.createServer(async (req, res) => {
         ws.config.updatedAt = Date.now();
       }
 
-      // Actualizar recargo manual en Bs./USDT (exclusivo Admin Supremo)
-      if (body.priceSpreadVes !== undefined && authSession.role === 'ADMIN') {
+      // Actualizar recargo manual en Bs./USDT (ADMIN y COMERCIANTES)
+      if (body.priceSpreadVes !== undefined) {
         const parsedSpread = parseSpreadVesInput(body.priceSpreadVes);
         if (parsedSpread === null) {
           return sendJson(res, 400, { ok: false, error: 'Ingresa un monto válido en Bs./USDT mayor o igual a 0 (ej: 0,50, 1, 2, 3).' });
         }
         targetCycle.priceSpreadVes = parsedSpread;
+        if (authSession.role === 'MERCHANT' && parsedSpread === 0) {
+          liveMerchantSpreadCache.delete(`${getOperatorId(authSession)}::${payMethod}`);
+        }
       }
 
       // Actualizar hora de inicio del ciclo del día de hoy si fue modificada
@@ -2222,13 +2311,11 @@ const server = http.createServer(async (req, res) => {
         0.425
       );
 
-      const preservedSpread = authSession.role === 'ADMIN'
-        ? (foundCycle.priceSpreadVes !== undefined
-            ? Number(foundCycle.priceSpreadVes)
-            : (foundCycle.summary && foundCycle.summary.priceSpreadVes !== undefined
-                ? Number(foundCycle.summary.priceSpreadVes)
-                : 0))
-        : 0;
+      const preservedSpread = foundCycle.priceSpreadVes !== undefined
+        ? Number(foundCycle.priceSpreadVes)
+        : (foundCycle.summary && foundCycle.summary.priceSpreadVes !== undefined
+            ? Number(foundCycle.summary.priceSpreadVes)
+            : 0);
 
       const reopenedCycle = {
         id: foundCycle.id,
@@ -2279,13 +2366,11 @@ const server = http.createServer(async (req, res) => {
         targetCycle.serviceFeePercent !== undefined ? targetCycle.serviceFeePercent : (body.summary && body.summary.serviceFeePercent),
         ws.config.serviceFeePercent || 0.425
       );
-      const priceSpreadVes = authSession.role === 'ADMIN'
-        ? (targetCycle.priceSpreadVes !== undefined
-            ? Number(targetCycle.priceSpreadVes)
-            : (body.summary && body.summary.priceSpreadVes !== undefined
-                ? Number(body.summary.priceSpreadVes)
-                : 0))
-        : 0;
+      const priceSpreadVes = targetCycle.priceSpreadVes !== undefined
+        ? Number(targetCycle.priceSpreadVes)
+        : (body.summary && body.summary.priceSpreadVes !== undefined
+            ? Number(body.summary.priceSpreadVes)
+            : 0);
 
       const rawFinishedCycle = {
         ...targetCycle,
@@ -2314,22 +2399,17 @@ const server = http.createServer(async (req, res) => {
 
       ws.cycleHistory.unshift(finishedCycle);
       ws.activeCycles[payMethod] = null;
+      if (authSession.role === 'MERCHANT') {
+        liveMerchantSpreadCache.delete(`${myOpId}::${payMethod}`);
+      }
       saveData(data);
 
-      const isSuperAdmin = authSession.role === 'ADMIN';
       return sendJson(res, 200, {
         ok: true,
         message: `Ciclo de ${payMethod} finalizado y guardado en el historial (${feePercent}%).`,
-        finishedCycle: isSuperAdmin ? finishedCycle : sanitizeCycleForExternal(finishedCycle),
-        activeCycles: isSuperAdmin
-          ? ws.activeCycles
-          : {
-              'Banesco': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banesco']),
-              'Banco de Venezuela': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banco de Venezuela'])
-            },
-        cycleHistory: isSuperAdmin
-          ? ws.cycleHistory
-          : (ws.cycleHistory || []).map(sanitizeCycleForExternal)
+        finishedCycle,
+        activeCycles: ws.activeCycles,
+        cycleHistory: ws.cycleHistory
       });
     }
 
@@ -2340,6 +2420,9 @@ const server = http.createServer(async (req, res) => {
       const ws = getWorkspace(data, authSession);
       const payMethod = (body.payMethod || 'Banesco').trim();
       ws.activeCycles[payMethod] = null;
+      if (authSession.role === 'MERCHANT') {
+        liveMerchantSpreadCache.delete(`${getOperatorId(authSession)}::${payMethod}`);
+      }
       saveData(data);
       return sendJson(res, 200, {
         ok: true,
@@ -2362,7 +2445,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // 7b. Editar VES Pagados, % de comisión y/o recargo manual (+Bs/USDT, solo Admin) de un ciclo guardado en el historial
+    // 7b. Editar VES Pagados, % de comisión y/o recargo manual (+Bs/USDT, ADMIN y COMERCIANTES) de un ciclo guardado en el historial
     if (req.method === 'POST' && pathname === '/api/cycle/history-update') {
       const body = await readJsonBody(req);
       const cycleId = String(body.cycleId || '').trim();
@@ -2373,9 +2456,6 @@ const server = http.createServer(async (req, res) => {
 
       if (!cycleId) {
         return sendJson(res, 400, { ok: false, error: 'Falta el ID del ciclo a actualizar.' });
-      }
-      if (hasSpreadUpdate && authSession.role !== 'ADMIN') {
-        return sendJson(res, 403, { ok: false, error: 'Acción exclusiva del Administrador Supremo.' });
       }
       if (!hasVesUpdate && !hasFeeUpdate && !hasSpreadUpdate) {
         return sendJson(res, 400, { ok: false, error: 'Debes indicar un nuevo monto en Bs., porcentaje de comisión o recargo en Bs./USDT.' });
@@ -2420,7 +2500,6 @@ const server = http.createServer(async (req, res) => {
         ws.cycleHistory[targetIdx] = recalculated;
         saveData(data);
 
-        const isSuperAdmin = authSession.role === 'ADMIN';
         const msg = hasSpreadUpdate
           ? (parsedSpreadUpdate > 0
               ? `Recargo de +Bs. ${parsedSpreadUpdate.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/USDT aplicado a cada compra y factura recalculada correctamente.`
@@ -2430,10 +2509,8 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, {
           ok: true,
           message: msg,
-          updatedCycle: isSuperAdmin ? recalculated : sanitizeCycleForExternal(recalculated),
-          cycleHistory: isSuperAdmin
-            ? ws.cycleHistory
-            : (ws.cycleHistory || []).map(sanitizeCycleForExternal)
+          updatedCycle: recalculated,
+          cycleHistory: ws.cycleHistory
         });
       }
 
@@ -2688,14 +2765,11 @@ const server = http.createServer(async (req, res) => {
 
       saveData(data);
 
-      const isSuperAdmin = authSession.role === 'ADMIN';
       return sendJson(res, 200, {
         ok: true,
         message: `VES Pagados actualizado a Bs. ${newTotalVes.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${targetFeePercent}%) y ciclo recalculado correctamente.`,
-        updatedCycle: isSuperAdmin ? targetCycle : sanitizeCycleForExternal(targetCycle),
-        cycleHistory: isSuperAdmin
-          ? ws.cycleHistory
-          : (ws.cycleHistory || []).map(sanitizeCycleForExternal)
+        updatedCycle: targetCycle,
+        cycleHistory: ws.cycleHistory
       });
     }
 
@@ -2942,14 +3016,11 @@ const server = http.createServer(async (req, res) => {
 
       saveData(data);
 
-      const isSuperAdmin = authSession.role === 'ADMIN';
       return sendJson(res, 200, {
         ok: true,
         message: `Facturas fusionadas correctamente en "${mergedName}" (Bs. ${totalVes.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} • Comisión ${feePercent}%).`,
-        mergedCycle: isSuperAdmin ? mergedCycle : sanitizeCycleForExternal(mergedCycle),
-        cycleHistory: isSuperAdmin
-          ? ws.cycleHistory
-          : (ws.cycleHistory || []).map(sanitizeCycleForExternal)
+        mergedCycle,
+        cycleHistory: ws.cycleHistory
       });
     }
 
@@ -3030,9 +3101,7 @@ const server = http.createServer(async (req, res) => {
               cycle.serviceFeePercent,
               op.ws.config && op.ws.config.serviceFeePercent
             );
-            const cycleSpread = op.id === 'ADMIN'
-              ? Math.max(0, Number(cycle.priceSpreadVes || 0))
-              : 0;
+            const cycleSpread = Math.max(0, Number(cycle.priceSpreadVes || 0));
             const normalizedForCycle = rawOrdersWithMethod.map((raw) => normalizeOrder(raw, cycleFee, cycleSpread));
             const built = buildOrderSummary(normalizedForCycle, {
               startTime: cycle.startTime,
@@ -3046,6 +3115,20 @@ const server = http.createServer(async (req, res) => {
               serviceFeePercent: cycleFee,
               priceSpreadVes: cycleSpread
             });
+
+            if (op.id !== 'ADMIN') {
+              const cacheKey = `${op.id}::${bankKey}`;
+              if (cycleSpread > 0) {
+                liveMerchantSpreadCache.set(cacheKey, {
+                  cycleId: cycle.id,
+                  spreadProfitUsdt: Number(built.summary.totalSpreadProfitUsdt || 0),
+                  spreadProfitVes: Number(built.summary.totalSpreadProfitVes || 0),
+                  updatedAt: Date.now()
+                });
+              } else {
+                liveMerchantSpreadCache.delete(cacheKey);
+              }
+            }
 
             const entryKey = `${op.id}::${bankKey}`;
             syncedDataByKey[entryKey] = {
@@ -3074,6 +3157,9 @@ const server = http.createServer(async (req, res) => {
               };
               op.ws.cycleHistory.unshift(finishedCycle);
               op.ws.activeCycles[bankKey] = null;
+              if (op.id !== 'ADMIN') {
+                liveMerchantSpreadCache.delete(`${op.id}::${bankKey}`);
+              }
               autoCompletedCycles.push(sanitizeCycleForExternal(finishedCycle));
               dataChanged = true;
             }
@@ -3157,13 +3243,15 @@ const server = http.createServer(async (req, res) => {
       const fundingBalance = await fetchFundingUsdtBalance(apiKey, secretKey);
 
       if (activeEntries.length === 0) {
+        const mInfo = authSession.role === 'ADMIN' ? buildMerchantsSummary(data) : null;
         return sendJson(res, 200, {
           ok: true,
           pingMs: lastBinancePingMs,
           fundingBalance,
           activeCycles: ws.activeCycles,
           cycleHistory: ws.cycleHistory,
-          cyclesData: {}
+          cyclesData: {},
+          ...(mInfo ? { merchants: mInfo.merchants, merchantsSpreadSummary: mInfo.merchantsSpreadSummary } : {})
         });
       }
 
@@ -3215,9 +3303,7 @@ const server = http.createServer(async (req, res) => {
           cycle.serviceFeePercent,
           ws.config.serviceFeePercent || 0.425
         );
-        const cycleSpread = authSession.role === 'ADMIN'
-          ? Math.max(0, Number(cycle.priceSpreadVes || 0))
-          : 0;
+        const cycleSpread = Math.max(0, Number(cycle.priceSpreadVes || 0));
         const normalizedForCycle = rawOrdersWithMethod.map((raw) => normalizeOrder(raw, cycleFee, cycleSpread));
         const built = buildOrderSummary(normalizedForCycle, {
           startTime: cycle.startTime,
@@ -3231,7 +3317,21 @@ const server = http.createServer(async (req, res) => {
           serviceFeePercent: cycleFee,
           priceSpreadVes: cycleSpread
         });
-        cyclesData[bankKey] = authSession.role === 'ADMIN' ? built : sanitizeOrderSummaryForExternal(built);
+        cyclesData[bankKey] = built;
+
+        if (authSession.role === 'MERCHANT') {
+          const cacheKey = `${myOpId}::${bankKey}`;
+          if (cycleSpread > 0) {
+            liveMerchantSpreadCache.set(cacheKey, {
+              cycleId: cycle.id,
+              spreadProfitUsdt: Number(built.summary.totalSpreadProfitUsdt || 0),
+              spreadProfitVes: Number(built.summary.totalSpreadProfitVes || 0),
+              updatedAt: Date.now()
+            });
+          } else {
+            liveMerchantSpreadCache.delete(cacheKey);
+          }
+        }
 
         // Si ya se compró el 100% de los Bs. asignados al cliente con órdenes completadas,
         // finalizar y guardar el ciclo automáticamente tanto para el cliente como para el comerciante.
@@ -3255,7 +3355,10 @@ const server = http.createServer(async (req, res) => {
           };
           ws.cycleHistory.unshift(finishedCycle);
           ws.activeCycles[bankKey] = null;
-          autoCompletedCycles.push(authSession.role === 'ADMIN' ? finishedCycle : sanitizeCycleForExternal(finishedCycle));
+          if (authSession.role === 'MERCHANT') {
+            liveMerchantSpreadCache.delete(`${myOpId}::${bankKey}`);
+          }
+          autoCompletedCycles.push(finishedCycle);
           cacheUpdated = true;
         }
       }
@@ -3264,22 +3367,16 @@ const server = http.createServer(async (req, res) => {
         saveData(data);
       }
 
-      const isSuperAdmin = authSession.role === 'ADMIN';
+      const mInfo = authSession.role === 'ADMIN' ? buildMerchantsSummary(data) : null;
       return sendJson(res, 200, {
         ok: true,
         pingMs: lastBinancePingMs,
         fundingBalance,
-        activeCycles: isSuperAdmin
-          ? ws.activeCycles
-          : {
-              'Banesco': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banesco']),
-              'Banco de Venezuela': sanitizeCycleForExternal(ws.activeCycles && ws.activeCycles['Banco de Venezuela'])
-            },
-        cycleHistory: isSuperAdmin
-          ? ws.cycleHistory
-          : (ws.cycleHistory || []).map(sanitizeCycleForExternal),
+        activeCycles: ws.activeCycles,
+        cycleHistory: ws.cycleHistory,
         autoCompletedCycles,
-        cyclesData
+        cyclesData,
+        ...(mInfo ? { merchants: mInfo.merchants, merchantsSpreadSummary: mInfo.merchantsSpreadSummary } : {})
       });
     }
 
@@ -3289,7 +3386,8 @@ const server = http.createServer(async (req, res) => {
       const ws = getWorkspace(data, authSession);
       const { apiKey, secretKey } = ws.config;
       const defaultFee = normalizeServiceFeePercent(ws.config.serviceFeePercent, 0.425);
-      const opSpreadVes = authSession.role === 'ADMIN'
+      const isOp = authSession.role === 'ADMIN' || authSession.role === 'MERCHANT';
+      const opSpreadVes = isOp
         ? (parseSpreadVesInput(parsedUrl.searchParams.get('priceSpreadVes')) || 0)
         : 0;
 
@@ -3345,7 +3443,7 @@ const server = http.createServer(async (req, res) => {
 
       return sendJson(res, 200, {
         ok: true,
-        ...(authSession.role === 'ADMIN' ? result : sanitizeOrderSummaryForExternal(result))
+        ...(isOp ? result : sanitizeOrderSummaryForExternal(result))
       });
     }
 

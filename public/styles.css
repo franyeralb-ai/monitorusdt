@@ -1517,6 +1517,85 @@ select:focus {
   color: #047857;
 }
 
+.status-spread-merchants {
+  background: linear-gradient(135deg, #ecfdf5 0%, #d1fae5 100%);
+  color: #065f46;
+  border: 1.5px solid #34d399;
+  cursor: pointer;
+  font-family: inherit;
+  transition: all 0.16s ease;
+  box-shadow: 0 2px 8px rgba(16, 185, 129, 0.14);
+}
+
+.status-spread-merchants:hover {
+  background: linear-gradient(135deg, #d1fae5 0%, #a7f3d0 100%);
+  transform: translateY(-1px);
+}
+
+.status-spread-merchants strong {
+  color: #047857;
+  font-family: 'JetBrains Mono', monospace;
+  font-weight: 800;
+}
+
+.merchants-spread-banner {
+  background: linear-gradient(135deg, #ecfdf5 0%, #f0fdf4 100%);
+  border: 1.5px solid #6ee7b7;
+  border-radius: 12px;
+  padding: 14px 18px;
+  margin-bottom: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.merchants-spread-title {
+  font-size: 0.78rem;
+  font-weight: 800;
+  color: #065f46;
+  letter-spacing: 0.3px;
+}
+
+.merchants-spread-sub {
+  font-size: 0.78rem;
+  color: #047857;
+  margin-top: 2px;
+}
+
+.merchants-spread-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.merchants-spread-usdt {
+  font-family: 'Plus Jakarta Sans', 'Inter', sans-serif;
+  font-size: 1.2rem;
+  font-weight: 800;
+  color: #047857;
+}
+
+.merchants-spread-ves {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #b45309;
+}
+
+.merchant-live-spread-pill {
+  display: inline-block;
+  margin-top: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #fef3c7;
+  border: 1px solid #fcd34d;
+  color: #92400e;
+  font-size: 0.64rem;
+  font-weight: 800;
+}
+
 .text-profit { color: var(--purple); }
 .text-success { color: var(--green); }
 .text-gold { color: var(--gold); }

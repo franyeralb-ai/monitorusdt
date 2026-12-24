@@ -11,6 +11,8 @@ const state = {
   defaultServiceFeePercent: 0.425,
   selectedBank: 'Banesco', // 'Banesco' | 'Banco de Venezuela'
   merchants: [],
+  merchantsSpreadSummary: null,
+  viewingMerchantSpreadId: null,
   shareableOperators: [],
   sharingClientId: null,
   clients: [],
@@ -533,6 +535,11 @@ function setupEventListeners() {
     state.selectedClientCycleKey = null;
     state.cycleHistory = [];
     state.viewingHistoryCycle = null;
+    state.merchants = [];
+    state.merchantsSpreadSummary = null;
+    state.viewingMerchantSpreadId = null;
+    const msdb = document.getElementById('merchantSpreadDetailBox');
+    if (msdb) msdb.classList.add('hidden');
     const cmw = document.getElementById('clientMultiCyclesWrap');
     if (cmw) cmw.classList.add('hidden');
     const scb = document.getElementById('shareClientBox');
@@ -545,15 +552,32 @@ function setupEventListeners() {
   // Mostrar/ocultar panel de Gestión de Comerciantes (Exclusivo ADMIN SUPREMO)
   const merchantsSection = document.getElementById('merchantsSection');
   const btnToggleMerchants = document.getElementById('btnToggleMerchantsPanel');
+  const merchantsSpreadBadge = document.getElementById('merchantsSpreadBadge');
+  const btnCloseMerchantSpreadDetail = document.getElementById('btnCloseMerchantSpreadDetail');
   if (btnToggleMerchants && merchantsSection) {
     btnToggleMerchants.addEventListener('click', () => {
       merchantsSection.classList.toggle('hidden');
       if (!merchantsSection.classList.contains('hidden')) {
+        renderMerchantsSection();
         document.getElementById('inputMerchantName').focus();
       }
     });
     document.getElementById('btnCloseMerchantsPanel').addEventListener('click', () => {
       merchantsSection.classList.add('hidden');
+    });
+  }
+  if (merchantsSpreadBadge && merchantsSection) {
+    merchantsSpreadBadge.addEventListener('click', () => {
+      merchantsSection.classList.remove('hidden');
+      renderMerchantsSection();
+      merchantsSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }
+  if (btnCloseMerchantSpreadDetail) {
+    btnCloseMerchantSpreadDetail.addEventListener('click', () => {
+      state.viewingMerchantSpreadId = null;
+      const box = document.getElementById('merchantSpreadDetailBox');
+      if (box) box.classList.add('hidden');
     });
   }
 
@@ -575,9 +599,11 @@ function setupEventListeners() {
           body: JSON.stringify({ name, password })
         });
         state.merchants = res.merchants || [];
+        if (res.merchantsSpreadSummary !== undefined) state.merchantsSpreadSummary = res.merchantsSpreadSummary;
         nameInput.value = '';
         passInput.value = '';
         renderMerchantsSection();
+        updateApiBadge();
         showAlert(`✅ ${res.message}`, 'success');
       } catch (err) {
         showAlert(`❌ ${err.message}`, 'error');
@@ -780,7 +806,7 @@ function setupEventListeners() {
     const customStartMs = getTimeSelectMs('cycleStart');
     const spreadInput = document.getElementById('cycleSpreadVesInput');
     let priceSpreadVes = 0;
-    if (state.userRole === 'ADMIN' && spreadInput && spreadInput.value.trim() !== '') {
+    if (isOperatorRole() && spreadInput && spreadInput.value.trim() !== '') {
       const parsedSp = parseSpreadVesInput(spreadInput.value);
       if (parsedSp === null) {
         showAlert('⚠️ Ingresa un monto válido en +Bs/USDT (ej: 0,50, 1, 2, 3 o déjalo vacío).', 'info');
@@ -795,7 +821,7 @@ function setupEventListeners() {
       offsetMinutes: 0,
       serviceFeePercent,
       targetVes: targetVes > 0 ? targetVes : null,
-      ...(state.userRole === 'ADMIN' ? { priceSpreadVes } : {}),
+      ...(isOperatorRole() ? { priceSpreadVes } : {}),
       ...(customStartMs > 0 ? { startTime: customStartMs } : {})
     };
 
@@ -896,7 +922,7 @@ function setupEventListeners() {
 
       const editSpreadInp = document.getElementById('editCycleSpreadVesInput');
       let editedSpreadVes;
-      if (state.userRole === 'ADMIN' && editSpreadInp) {
+      if (isOperatorRole() && editSpreadInp) {
         const parsedSp = parseSpreadVesInput(editSpreadInp.value);
         if (parsedSp === null) {
           showAlert('⚠️ Ingresa un valor válido en +Bs/USDT (ej: 0,50, 1, 2, 3 o 0 para quitarlo).', 'info');
@@ -1203,6 +1229,7 @@ async function loadInitialState() {
     if (res.pingMs) state.pingMs = res.pingMs;
     if (res.fundingBalance !== undefined) state.fundingBalance = res.fundingBalance;
     state.merchants = res.merchants || [];
+    state.merchantsSpreadSummary = res.merchantsSpreadSummary || null;
     state.shareableOperators = res.shareableOperators || [];
     state.clients = res.clients || [];
     state.activeCycles = res.activeCycles || { 'Banesco': null, 'Banco de Venezuela': null };
@@ -1252,19 +1279,43 @@ async function loadInitialState() {
   }
 }
 
-// Renderizar tabla de Comerciantes (Exclusivo ADMIN SUPREMO)
+// Renderizar tabla de Comerciantes y resumen de ganancias extra 🔒 +Bs/USDT (Exclusivo ADMIN SUPREMO)
 function renderMerchantsSection() {
   if (state.userRole !== 'ADMIN') return;
   const tbody = document.getElementById('merchantsTableBody');
   if (!tbody) return;
 
   const list = state.merchants || [];
+  const summary = state.merchantsSpreadSummary || {
+    savedSpreadProfitUsdt: list.reduce((a, m) => a + Number(m.spreadProfitUsdt || 0), 0),
+    savedSpreadProfitVes: list.reduce((a, m) => a + Number(m.spreadProfitVes || 0), 0),
+    liveSpreadProfitUsdt: list.reduce((a, m) => a + Number(m.liveSpreadProfitUsdt || 0), 0),
+    liveSpreadProfitVes: list.reduce((a, m) => a + Number(m.liveSpreadProfitVes || 0), 0),
+    totalSpreadProfitUsdt: list.reduce((a, m) => a + Number(m.totalSpreadProfitUsdt || m.spreadProfitUsdt || 0), 0),
+    totalSpreadProfitVes: list.reduce((a, m) => a + Number(m.totalSpreadProfitVes || m.spreadProfitVes || 0), 0),
+    totalSpreadCycles: list.reduce((a, m) => a + Number(m.spreadCycleCount || 0), 0)
+  };
+
+  const sumUsdtEl = document.getElementById('merchantsSpreadSummaryUsdt');
+  const sumVesEl = document.getElementById('merchantsSpreadSummaryVes');
+  const sumMetaEl = document.getElementById('merchantsSpreadSummaryMeta');
+  if (sumUsdtEl) sumUsdtEl.textContent = `+${fmtCommUsdt.format(summary.totalSpreadProfitUsdt || 0)} USDT`;
+  if (sumVesEl) sumVesEl.textContent = formatVes(summary.totalSpreadProfitVes || 0);
+  if (sumMetaEl) {
+    const liveNote = Number(summary.liveSpreadProfitUsdt || 0) > 0
+      ? ` • +${fmtCommUsdt.format(summary.liveSpreadProfitUsdt)} USDT en ciclos en curso`
+      : '';
+    sumMetaEl.textContent = `Acumulado en ${summary.totalSpreadCycles || 0} facturas con +Bs/USDT entre ${list.length} comerciante(s)${liveNote}`;
+  }
+
   if (list.length === 0) {
     tbody.innerHTML = `
       <tr>
-        <td colspan="9" class="empty-row">No hay comerciantes registrados todavía. Crea uno arriba o permite que se registren desde el inicio.</td>
+        <td colspan="10" class="empty-row">No hay comerciantes registrados todavía. Crea uno arriba o permite que se registren desde el inicio.</td>
       </tr>
     `;
+    const detailBox = document.getElementById('merchantSpreadDetailBox');
+    if (detailBox) detailBox.classList.add('hidden');
     return;
   }
 
@@ -1273,6 +1324,18 @@ function renderMerchantsSection() {
       const apiBadge = m.hasApi
         ? `<span class="badge badge-active">✅ Configurada</span>`
         : `<span class="badge badge-pending">⚠️ Sin API</span>`;
+
+      const totalSpUsdt = Number(m.totalSpreadProfitUsdt !== undefined ? m.totalSpreadProfitUsdt : (m.spreadProfitUsdt || 0));
+      const totalSpVes = Number(m.totalSpreadProfitVes !== undefined ? m.totalSpreadProfitVes : (m.spreadProfitVes || 0));
+      const spCount = Number(m.spreadCycleCount || 0);
+      const activeList = Array.isArray(m.activeSpreadCycles) ? m.activeSpreadCycles : [];
+      const livePill = activeList.length > 0
+        ? `<br/><span class="merchant-live-spread-pill" title="Ciclo en curso con +Bs/USDT">● En curso: ${activeList.map((a) => `+${fmtVes.format(a.priceSpreadVes)} Bs`).join(', ')}</span>`
+        : '';
+
+      const detailBtn = (spCount > 0 || activeList.length > 0)
+        ? `<button type="button" class="btn-chip" onclick="viewMerchantSpreadDetail('${escapeHtml(m.id)}')" title="Ver facturas con +Bs/USDT de este comerciante">📊 +Bs</button>`
+        : '';
 
       return `
         <tr>
@@ -1283,10 +1346,16 @@ function renderMerchantsSection() {
           <td>${apiBadge}</td>
           <td class="text-center"><strong>${m.clientCount || 0}</strong> clientes</td>
           <td class="text-center"><strong>${m.cycleCount || 0}</strong> ciclos</td>
+          <td class="text-right">
+            <strong class="${totalSpUsdt > 0 ? 'text-success' : 'text-muted'}">+${fmtCommUsdt.format(totalSpUsdt)} USDT</strong>
+            <br/><small class="text-muted">(${formatVes(totalSpVes)}) • ${spCount} fact.</small>
+            ${livePill}
+          </td>
           <td>${formatDateTime(m.createdAt)}</td>
           <td class="text-center">
             <div class="actions-cell">
-              <button type="button" class="btn-chip" onclick="changeMerchantPassword('${escapeHtml(m.id)}')" title="Cambiar clave del comerciante">🔑 Cambiar Clave</button>
+              ${detailBtn}
+              <button type="button" class="btn-chip" onclick="changeMerchantPassword('${escapeHtml(m.id)}')" title="Cambiar clave del comerciante">🔑 Clave</button>
               <button type="button" class="btn-chip" onclick="deleteMerchantUser('${escapeHtml(m.id)}')" title="Eliminar comerciante">🗑️ Eliminar</button>
             </div>
           </td>
@@ -1294,6 +1363,77 @@ function renderMerchantsSection() {
       `;
     })
     .join('');
+
+  if (state.viewingMerchantSpreadId) {
+    renderMerchantSpreadDetail(state.viewingMerchantSpreadId);
+  }
+}
+
+window.viewMerchantSpreadDetail = function (merchantId) {
+  state.viewingMerchantSpreadId = merchantId;
+  renderMerchantSpreadDetail(merchantId);
+};
+
+function renderMerchantSpreadDetail(merchantId) {
+  const box = document.getElementById('merchantSpreadDetailBox');
+  const titleEl = document.getElementById('merchantSpreadDetailTitle');
+  const subEl = document.getElementById('merchantSpreadDetailSub');
+  const tbody = document.getElementById('merchantSpreadDetailBody');
+  if (!box || !tbody) return;
+
+  const merchant = (state.merchants || []).find((m) => m.id === merchantId);
+  if (!merchant) {
+    box.classList.add('hidden');
+    state.viewingMerchantSpreadId = null;
+    return;
+  }
+
+  const cycles = Array.isArray(merchant.spreadCycles) ? merchant.spreadCycles : [];
+  const actives = Array.isArray(merchant.activeSpreadCycles) ? merchant.activeSpreadCycles : [];
+  const totalUsdt = Number(merchant.totalSpreadProfitUsdt || merchant.spreadProfitUsdt || 0);
+  const totalVes = Number(merchant.totalSpreadProfitVes || merchant.spreadProfitVes || 0);
+
+  if (titleEl) titleEl.textContent = `🔒 Detalle de Ganancias +Bs/USDT — ${merchant.name}`;
+  if (subEl) {
+    subEl.textContent = `Total acumulado: +${fmtCommUsdt.format(totalUsdt)} USDT (${formatVes(totalVes)}) en ${cycles.length} factura(s) finalizada(s)${actives.length > 0 ? ` + ${actives.length} en curso` : ''}.`;
+  }
+
+  const rows = [];
+  for (const ac of actives) {
+    rows.push(`
+      <tr style="background:#fffbeb;">
+        <td><strong>● En Curso (${escapeHtml(ac.bank)})</strong></td>
+        <td><span class="badge badge-neutral">👤 ${escapeHtml(ac.clientName || 'General')}</span></td>
+        <td><span class="badge badge-banesco">${escapeHtml(ac.bank || 'Banesco')}</span></td>
+        <td><span class="badge badge-pending">En vivo</span></td>
+        <td class="text-right text-muted">--</td>
+        <td class="text-center"><strong>+Bs. ${fmtVes.format(ac.priceSpreadVes || 0)}</strong></td>
+        <td class="text-right text-success"><strong>+${fmtCommUsdt.format(ac.spreadProfitUsdt || 0)} USDT</strong></td>
+        <td class="text-right text-gold"><strong>${formatVes(ac.spreadProfitVes || 0)}</strong></td>
+      </tr>
+    `);
+  }
+  for (const c of cycles) {
+    rows.push(`
+      <tr>
+        <td><strong>${escapeHtml(c.name)}</strong>${c.isMerged ? ' <span class="badge badge-merged">🔀 Fusión</span>' : ''}</td>
+        <td><span class="badge badge-neutral">👤 ${escapeHtml(c.clientName || 'General')}</span></td>
+        <td><span class="badge badge-banesco">${escapeHtml(c.payMethod || 'Banesco')}</span></td>
+        <td>${formatDateTime(c.endTime)}</td>
+        <td class="text-right text-gold"><strong>${formatVes(c.totalVes || 0)}</strong></td>
+        <td class="text-center"><strong class="text-success">+Bs. ${fmtVes.format(c.priceSpreadVes || 0)}</strong></td>
+        <td class="text-right text-success"><strong>+${fmtCommUsdt.format(c.spreadProfitUsdt || 0)} USDT</strong></td>
+        <td class="text-right text-gold"><strong>${formatVes(c.spreadProfitVes || 0)}</strong></td>
+      </tr>
+    `);
+  }
+
+  if (rows.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-row">Este comerciante todavía no tiene facturas con +Bs/USDT.</td></tr>`;
+  } else {
+    tbody.innerHTML = rows.join('');
+  }
+  box.classList.remove('hidden');
 }
 
 window.changeMerchantPassword = async function (merchantId) {
@@ -1315,7 +1455,9 @@ window.changeMerchantPassword = async function (merchantId) {
       body: JSON.stringify({ password: trimmed })
     });
     state.merchants = res.merchants || [];
+    if (res.merchantsSpreadSummary !== undefined) state.merchantsSpreadSummary = res.merchantsSpreadSummary;
     renderMerchantsSection();
+    updateApiBadge();
     showAlert(`✅ ${res.message || 'Clave del comerciante actualizada correctamente.'}`, 'success');
   } catch (err) {
     showAlert(`❌ Error actualizando clave: ${err.message}`, 'error');
@@ -1331,7 +1473,10 @@ window.deleteMerchantUser = async function (merchantId) {
       method: 'DELETE'
     });
     state.merchants = res.merchants || [];
+    if (res.merchantsSpreadSummary !== undefined) state.merchantsSpreadSummary = res.merchantsSpreadSummary;
+    if (state.viewingMerchantSpreadId === merchantId) state.viewingMerchantSpreadId = null;
     renderMerchantsSection();
+    updateApiBadge();
     showAlert('🗑️ Comerciante eliminado correctamente.', 'info');
   } catch (err) {
     showAlert(`❌ Error eliminando comerciante: ${err.message}`, 'error');
@@ -1562,6 +1707,22 @@ function updateApiBadge() {
       }
     }
   }
+
+  const mSpreadBadge = document.getElementById('merchantsSpreadBadge');
+  const mSpreadText = document.getElementById('merchantsSpreadBadgeText');
+  if (mSpreadBadge && mSpreadText) {
+    if (state.userRole !== 'ADMIN') {
+      mSpreadBadge.classList.add('hidden');
+    } else {
+      mSpreadBadge.classList.remove('hidden');
+      const s = state.merchantsSpreadSummary || {};
+      const totalUsdt = Number(s.totalSpreadProfitUsdt || 0);
+      const totalVes = Number(s.totalSpreadProfitVes || 0);
+      const totalCycles = Number(s.totalSpreadCycles || 0);
+      mSpreadText.textContent = `+${fmtCommUsdt.format(totalUsdt)} USDT`;
+      mSpreadBadge.title = `Ganancia extra 🔒 +Bs/USDT de todos los Comerciantes: +${fmtCommUsdt.format(totalUsdt)} USDT (${formatVes(totalVes)}) en ${totalCycles} factura(s). Clic para ver detalle.`;
+    }
+  }
 }
 
 // Temporizador de 1s (cronómetros) y 4s (actualización continua en vivo de ciclos activos y Ping)
@@ -1594,6 +1755,13 @@ function startGlobalTimers() {
         if (pRes.fundingBalance !== undefined) {
           state.fundingBalance = pRes.fundingBalance;
         }
+        if (state.userRole === 'ADMIN' && Array.isArray(pRes.merchants)) {
+          state.merchants = pRes.merchants;
+          if (pRes.merchantsSpreadSummary !== undefined) {
+            state.merchantsSpreadSummary = pRes.merchantsSpreadSummary;
+          }
+          renderMerchantsSection();
+        }
         updateApiBadge();
       } catch (e) {}
     }
@@ -1620,6 +1788,13 @@ async function syncActiveCycles(silent = false) {
     }
     if (res.fundingBalance !== undefined) {
       state.fundingBalance = res.fundingBalance;
+    }
+    if (state.userRole === 'ADMIN' && Array.isArray(res.merchants)) {
+      state.merchants = res.merchants;
+      if (res.merchantsSpreadSummary !== undefined) {
+        state.merchantsSpreadSummary = res.merchantsSpreadSummary;
+      }
+      renderMerchantsSection();
     }
     updateApiBadge();
     if (res.activeCycles) {
@@ -1919,10 +2094,10 @@ function renderCycleControlCard() {
     const spreadWrapEl = document.getElementById('activeCycleSpreadWrap');
     const spreadTextEl = document.getElementById('activeCycleSpreadText');
     if (spreadWrapEl && spreadTextEl) {
-      const activeSpread = state.userRole === 'ADMIN'
+      const activeSpread = isAdmin
         ? Number(activeCycle.priceSpreadVes !== undefined ? activeCycle.priceSpreadVes : ((bankData.summary && bankData.summary.priceSpreadVes) || 0))
         : 0;
-      const showSp = state.userRole === 'ADMIN' && activeSpread > 0;
+      const showSp = isAdmin && activeSpread > 0;
       spreadWrapEl.classList.toggle('hidden', !showSp);
       if (showSp) {
         spreadTextEl.textContent = `🔒 +Bs. ${fmtVes.format(activeSpread)}/USDT`;
@@ -2078,7 +2253,7 @@ function renderKpis() {
   const { bankName, bankLabel, isHistory, serviceFeePercent, summary } = getDisplayedData();
   const s = summary || {};
   const upperBank = String(bankName || state.selectedBank).toUpperCase();
-  const isSuperAdmin = state.userRole === 'ADMIN';
+  const isOperator = isOperatorRole();
   const feePercent = normalizeFeePercent(
     s.serviceFeePercent !== undefined ? s.serviceFeePercent : serviceFeePercent,
     0.425
@@ -2141,7 +2316,7 @@ function renderKpis() {
   document.getElementById('kpiTotalMyCommissionUsdt').textContent = `${fmtCommUsdt.format(totalMyCommissionUsdt)} USDT`;
   document.getElementById('kpiTotalMyCommissionVes').textContent = formatVes(totalMyCommissionVes);
 
-  // Ganancia extra oculta (+Bs/USDT manual) — visible ÚNICAMENTE para el Admin Supremo cuando está activa (> 0)
+  // Ganancia extra oculta (+Bs/USDT manual) — visible para Operadores (ADMIN y COMERCIANTES), oculta al Cliente
   const spreadDiv = document.getElementById('kpiSpreadDivider');
   const spreadRow = document.getElementById('kpiSpreadRow');
   if (spreadDiv && spreadRow) {
@@ -2149,7 +2324,7 @@ function renderKpis() {
     const spreadProfitUsdt = Number(s.totalSpreadProfitUsdt || 0);
     const spreadProfitVes = Number(s.totalSpreadProfitVes || 0);
     const hasSpread = spreadVesUnit > 0 || spreadProfitUsdt > 0;
-    const showSpread = isSuperAdmin && hasSpread;
+    const showSpread = isOperator && hasSpread;
 
     spreadDiv.classList.toggle('hidden', !showSpread);
     spreadRow.classList.toggle('hidden', !showSpread);
@@ -2298,16 +2473,15 @@ function renderHistoryTable() {
         ? Number(s.totalMyCommissionVes)
         : myCommUsdt * avgRate;
 
-      const isSuperAdmin = state.userRole === 'ADMIN';
-      const spreadUnitVes = isSuperAdmin ? Number(c.priceSpreadVes !== undefined ? c.priceSpreadVes : (s.priceSpreadVes || 0)) : 0;
-      const spreadUsdt = isSuperAdmin ? Number(s.totalSpreadProfitUsdt || 0) : 0;
-      const spreadVes = isSuperAdmin ? Number(s.totalSpreadProfitVes || 0) : 0;
+      const spreadUnitVes = isAdmin ? Number(c.priceSpreadVes !== undefined ? c.priceSpreadVes : (s.priceSpreadVes || 0)) : 0;
+      const spreadUsdt = isAdmin ? Number(s.totalSpreadProfitUsdt || 0) : 0;
+      const spreadVes = isAdmin ? Number(s.totalSpreadProfitVes || 0) : 0;
       const realProfitUsdt = myCommUsdt + spreadUsdt;
       const realProfitVes = myCommVes + spreadVes;
-      const spreadBtnHtml = isSuperAdmin
+      const spreadBtnHtml = isAdmin
         ? `<br/><button type="button" class="btn-spread-inline ${spreadUnitVes > 0 ? 'has-spread' : ''}" onclick="editSavedCycleSpread('${escapeHtml(c.id)}')" title="Agregar o editar Bs. extra por USDT en cada compra de esta factura (Ej: 0,50, 1, 2, 3 o 0 para quitar)">🔒 ${spreadUnitVes > 0 ? `+${fmtVes.format(spreadUnitVes)} Bs ✏️` : '+Bs/USDT'}</button>`
         : '';
-      const spreadHistoryHtml = (isSuperAdmin && spreadUsdt > 0)
+      const spreadHistoryHtml = (isAdmin && spreadUsdt > 0)
         ? `<br/><div class="spread-history-tag" title="Ganancia extra (+${fmtVes.format(spreadUnitVes)} Bs/USDT): +${fmtCommUsdt.format(spreadUsdt)} USDT (${formatVes(spreadVes)}) • Total real combinado: +${fmtCommUsdt.format(realProfitUsdt)} USDT (${formatVes(realProfitVes)})">+${fmtCommUsdt.format(spreadUsdt)} extra • Real: +${fmtCommUsdt.format(realProfitUsdt)} USDT</div>`
         : '';
 
@@ -2453,9 +2627,9 @@ function updateMergePreview() {
   const serviceComm = totalNet * feeRate;
   const clientUsdt = Math.max(0, totalNet - serviceComm);
   const totalOrders = Number(s1.orderCount || (c1.orders && c1.orders.length) || 0) + Number(s2.orderCount || (c2.orders && c2.orders.length) || 0);
-  const isSuperAdmin = state.userRole === 'ADMIN';
-  const totalSpreadUsdt = isSuperAdmin ? (Number(s1.totalSpreadProfitUsdt || 0) + Number(s2.totalSpreadProfitUsdt || 0)) : 0;
-  const spreadPreviewHtml = (isSuperAdmin && totalSpreadUsdt > 0)
+  const isOp = isOperatorRole();
+  const totalSpreadUsdt = isOp ? (Number(s1.totalSpreadProfitUsdt || 0) + Number(s2.totalSpreadProfitUsdt || 0)) : 0;
+  const spreadPreviewHtml = (isOp && totalSpreadUsdt > 0)
     ? `<div class="merge-preview-item" style="background:#ecfdf5; border-color:#6ee7b7;"><span style="color:#065f46;">🔒 Extra (+Bs) / Real</span><strong style="color:#047857;">+${fmtCommUsdt.format(totalSpreadUsdt)} / +${fmtCommUsdt.format(serviceComm + totalSpreadUsdt)} USDT</strong></div>`
     : '';
 
@@ -2500,9 +2674,9 @@ window.changeSavedCycleFee = async function (cycleId, newFeeStr) {
   }
 };
 
-// Agregar o editar recargo manual en Bs./USDT a cada compra de una factura guardada (Exclusivo Admin Supremo)
+// Agregar o editar recargo manual en Bs./USDT a cada compra de una factura guardada (ADMIN y COMERCIANTES)
 window.editSavedCycleSpread = async function (cycleId) {
-  if (state.userRole !== 'ADMIN') return;
+  if (!isOperatorRole()) return;
   const found = (state.cycleHistory || []).find((c) => c.id === cycleId);
   if (!found) return;
 

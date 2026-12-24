@@ -197,6 +197,9 @@
       <div id="fundingBalanceBadge" class="status-badge status-funding admin-only" title="Saldo disponible en tu Billetera de Fondos de Binance">
         <span>💰 Fondos: <strong id="fundingBalanceText">-- USDT</strong></span>
       </div>
+      <button type="button" id="merchantsSpreadBadge" class="status-badge status-spread-merchants super-admin-only hidden" title="Ganancia extra total por 🔒 +Bs/USDT generada por todos los Comerciantes (clic para ver el detalle)">
+        <span>🔒 Extra Comerciantes: <strong id="merchantsSpreadBadgeText">+0.00 USDT</strong></span>
+      </button>
       <div id="apiStatusBadge" class="status-badge status-ok">
         <span class="dot"></span>
         <span id="apiStatusText">Binance Ping: -- ms</span>
@@ -250,6 +253,18 @@
         </div>
       </form>
 
+      <!-- Resumen Global de Ganancia Extra (🔒 +Bs/USDT) de todos los Comerciantes -->
+      <div id="merchantsSpreadSummaryBar" class="merchants-spread-banner">
+        <div class="merchants-spread-left">
+          <div class="merchants-spread-title">🔒 GANANCIA EXTRA (+Bs/USDT) DE TODOS LOS COMERCIANTES</div>
+          <div class="merchants-spread-sub" id="merchantsSpreadSummaryMeta">En 0 facturas con recargo +Bs/USDT</div>
+        </div>
+        <div class="merchants-spread-right">
+          <strong class="merchants-spread-usdt" id="merchantsSpreadSummaryUsdt">+0.00 USDT</strong>
+          <span class="merchants-spread-ves" id="merchantsSpreadSummaryVes">Bs. 0,00</span>
+        </div>
+      </div>
+
       <div class="table-responsive">
         <table class="data-table">
           <thead>
@@ -261,16 +276,49 @@
               <th>Estado API Binance</th>
               <th class="text-center">Clientes Propios</th>
               <th class="text-center">Ciclos Guardados</th>
+              <th class="text-right">🔒 Ganancia +Bs/USDT</th>
               <th>Fecha de Registro</th>
               <th class="text-center">Acciones</th>
             </tr>
           </thead>
           <tbody id="merchantsTableBody">
             <tr>
-              <td colspan="9" class="empty-row">No hay comerciantes registrados todavía.</td>
+              <td colspan="10" class="empty-row">No hay comerciantes registrados todavía.</td>
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <!-- Detalle factura por factura de las ganancias 🔒 +Bs/USDT de un comerciante -->
+      <div id="merchantSpreadDetailBox" class="cycle-edit-box hidden" style="margin-top: 16px;">
+        <div class="share-client-header">
+          <div>
+            <strong id="merchantSpreadDetailTitle">🔒 Detalle de Ganancias +Bs/USDT</strong>
+            <p class="text-muted" id="merchantSpreadDetailSub" style="margin-top: 2px;">Facturas con recargo extra +Bs/USDT</p>
+          </div>
+          <button type="button" class="btn-icon" id="btnCloseMerchantSpreadDetail" title="Cerrar detalle">✕</button>
+        </div>
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Factura / Ciclo</th>
+                <th>Cliente</th>
+                <th>Banco</th>
+                <th>Fecha Cierre</th>
+                <th class="text-right">VES Pagados</th>
+                <th class="text-center">+Bs/USDT</th>
+                <th class="text-right">Ganancia Extra (USDT)</th>
+                <th class="text-right">Ganancia Extra (Bs.)</th>
+              </tr>
+            </thead>
+            <tbody id="merchantSpreadDetailBody">
+              <tr>
+                <td colspan="8" class="empty-row">Sin facturas con +Bs/USDT registradas.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -498,9 +546,9 @@
           </div>
         </div>
 
-        <div id="kpiSpreadDivider" class="kpi-dual-divider super-admin-only hidden"></div>
+        <div id="kpiSpreadDivider" class="kpi-dual-divider admin-only hidden"></div>
 
-        <div id="kpiSpreadRow" class="kpi-dual-row kpi-spread-row super-admin-only hidden" title="Ganancia extra por recargo manual en Bs./USDT — Exclusivo Admin Supremo">
+        <div id="kpiSpreadRow" class="kpi-dual-row kpi-spread-row admin-only hidden" title="Ganancia extra por recargo manual en Bs./USDT — Oculto para el Cliente">
           <div class="kpi-dual-top">
             <span class="kpi-dual-label kpi-spread-label" id="kpiSpreadLabel">🔒 EXTRA (+0,50 Bs/USDT)</span>
             <strong class="kpi-dual-val kpi-spread-val" id="kpiSpreadProfitUsdt">+0.00 USDT</strong>
@@ -575,9 +623,9 @@
               <option value="0.2">0.2%</option>
             </select>
           </div>
-          <div class="form-group spread-input-group super-admin-only hidden">
+          <div class="form-group spread-input-group admin-only hidden">
             <label for="cycleSpreadVesInput">🔒 +Bs/USDT (Opcional)</label>
-            <input type="text" inputmode="decimal" id="cycleSpreadVesInput" placeholder="0 (ej: 0,50 / 1 / 2)" autocomplete="off" title="Exclusivo Admin Supremo: suma estos Bs. extra a la tasa de cada compra (ej: 0,50, 1, 2, 3). Déjalo vacío o en 0 para usar tasa real." />
+            <input type="text" inputmode="decimal" id="cycleSpreadVesInput" placeholder="0 (ej: 0,50 / 1 / 2)" autocomplete="off" title="Suma estos Bs. extra a la tasa de cada compra de manera oculta al cliente (ej: 0,50, 1, 2, 3). Déjalo vacío o en 0 para usar tasa real." />
           </div>
           <div class="form-group">
             <label for="cycleStartHourSelect">🕒 Hora de Inicio Hoy (Opcional)</label>
@@ -668,9 +716,9 @@
                 <option value="0.2">0.2%</option>
               </select>
             </div>
-            <div class="form-group spread-input-group super-admin-only hidden">
+            <div class="form-group spread-input-group admin-only hidden">
               <label for="editCycleSpreadVesInput">🔒 +Bs/USDT</label>
-              <input type="text" inputmode="decimal" id="editCycleSpreadVesInput" placeholder="0 (ej: 0,50 / 1 / 2)" autocomplete="off" title="Exclusivo Admin Supremo: Bs. extra por USDT en cada compra de este ciclo (0 para quitar)" />
+              <input type="text" inputmode="decimal" id="editCycleSpreadVesInput" placeholder="0 (ej: 0,50 / 1 / 2)" autocomplete="off" title="Bs. extra por USDT en cada compra de este ciclo (oculto al cliente, 0 para quitar)" />
             </div>
             <div class="form-group">
               <label for="editCycleHourSelect">🕒 Hora de Inicio (Hoy)</label>
