@@ -375,10 +375,20 @@ function unlockAppScreen() {
   if (!isSuperAdmin) {
     const mSec = document.getElementById('merchantsSection');
     if (mSec) mSec.classList.add('hidden');
+    const mSpBadge = document.getElementById('merchantsSpreadBadge');
+    if (mSpBadge) mSpBadge.classList.add('hidden');
+    const mSpDetail = document.getElementById('merchantSpreadDetailBox');
+    if (mSpDetail) mSpDetail.classList.add('hidden');
   }
   if (!isOperator) {
     document.getElementById('clientsSection').classList.add('hidden');
     document.getElementById('apiConfigSection').classList.add('hidden');
+    const kpiSpDiv = document.getElementById('kpiSpreadDivider');
+    const kpiSpRow = document.getElementById('kpiSpreadRow');
+    const acSpWrap = document.getElementById('activeCycleSpreadWrap');
+    if (kpiSpDiv) kpiSpDiv.classList.add('hidden');
+    if (kpiSpRow) kpiSpRow.classList.add('hidden');
+    if (acSpWrap) acSpWrap.classList.add('hidden');
   }
 }
 

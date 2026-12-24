@@ -1799,7 +1799,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // Rutas de Operador (permitidas tanto a ADMIN Supremo como a MERCHANT, bloqueadas para CLIENT)
-    const operatorPaths = ['/api/config', '/api/test-connection', '/api/clients', '/api/cycle/start', '/api/cycle/stop', '/api/cycle/cancel'];
+    const operatorPaths = ['/api/config', '/api/test-connection', '/api/clients', '/api/orders', '/api/cycle/start', '/api/cycle/stop', '/api/cycle/cancel'];
     if (
       (operatorPaths.includes(pathname) || pathname.startsWith('/api/cycle/') || pathname.startsWith('/api/clients/')) &&
       authSession.role !== 'ADMIN' &&

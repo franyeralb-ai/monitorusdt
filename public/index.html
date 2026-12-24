@@ -546,11 +546,11 @@
           </div>
         </div>
 
-        <div id="kpiSpreadDivider" class="kpi-dual-divider admin-only hidden"></div>
+        <div id="kpiSpreadDivider" class="kpi-dual-divider hidden"></div>
 
-        <div id="kpiSpreadRow" class="kpi-dual-row kpi-spread-row admin-only hidden" title="Ganancia extra por recargo manual en Bs./USDT — Oculto para el Cliente">
+        <div id="kpiSpreadRow" class="kpi-dual-row kpi-spread-row hidden" title="Margen adicional por ajuste en Bs./USDT">
           <div class="kpi-dual-top">
-            <span class="kpi-dual-label kpi-spread-label" id="kpiSpreadLabel">🔒 EXTRA (+0,50 Bs/USDT)</span>
+            <span class="kpi-dual-label kpi-spread-label" id="kpiSpreadLabel">🔒 EXTRA</span>
             <strong class="kpi-dual-val kpi-spread-val" id="kpiSpreadProfitUsdt">+0.00 USDT</strong>
           </div>
           <div class="kpi-dual-sub kpi-spread-sub">
@@ -625,7 +625,7 @@
           </div>
           <div class="form-group spread-input-group admin-only hidden">
             <label for="cycleSpreadVesInput">🔒 +Bs/USDT (Opcional)</label>
-            <input type="text" inputmode="decimal" id="cycleSpreadVesInput" placeholder="0 (ej: 0,50 / 1 / 2)" autocomplete="off" title="Suma estos Bs. extra a la tasa de cada compra de manera oculta al cliente (ej: 0,50, 1, 2, 3). Déjalo vacío o en 0 para usar tasa real." />
+            <input type="text" inputmode="decimal" id="cycleSpreadVesInput" placeholder="0 (ej: 0,50 / 1 / 2)" autocomplete="off" title="Ajuste adicional en Bs. por USDT en cada compra (ej: 0,50, 1, 2, 3). Déjalo vacío o en 0 para tasa base." />
           </div>
           <div class="form-group">
             <label for="cycleStartHourSelect">🕒 Hora de Inicio Hoy (Opcional)</label>
@@ -718,7 +718,7 @@
             </div>
             <div class="form-group spread-input-group admin-only hidden">
               <label for="editCycleSpreadVesInput">🔒 +Bs/USDT</label>
-              <input type="text" inputmode="decimal" id="editCycleSpreadVesInput" placeholder="0 (ej: 0,50 / 1 / 2)" autocomplete="off" title="Bs. extra por USDT en cada compra de este ciclo (oculto al cliente, 0 para quitar)" />
+              <input type="text" inputmode="decimal" id="editCycleSpreadVesInput" placeholder="0 (ej: 0,50 / 1 / 2)" autocomplete="off" title="Ajuste en Bs. por USDT en cada compra de este ciclo (0 para quitar)" />
             </div>
             <div class="form-group">
               <label for="editCycleHourSelect">🕒 Hora de Inicio (Hoy)</label>
